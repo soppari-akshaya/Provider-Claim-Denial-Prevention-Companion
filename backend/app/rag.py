@@ -1,0 +1,293 @@
+from pathlib import Path
+from functools import lru_cache
+import requests
+
+from .config import (
+    OLLAMA_HOST,
+    OLLAMA_EMBED_MODEL,
+    RAG_DB,
+    RAG_COLLECTION
+)
+
+
+# ============================================================
+# REUSABLE HTTP SESSION
+# ============================================================
+
+_session = requests.Session()
+
+
+# ============================================================
+# CHROMA CACHE
+# ============================================================
+
+_client = None
+_collection = None
+
+
+def _get_collection():
+    """
+    Load ChromaDB only once.
+
+    The collection is cached in memory so we don't repeatedly
+    initialize the Chroma client for every request.
+    """
+
+    global _client, _collection
+
+    if _collection is None:
+        import chromadb
+
+        _client = chromadb.PersistentClient(
+            path=str(RAG_DB)
+        )
+
+        _collection = _client.get_collection(
+            RAG_COLLECTION
+        )
+
+    return _collection
+
+
+# ============================================================
+# EMBEDDING
+# ============================================================
+
+@lru_cache(maxsize=128)
+def embed(text: str):
+    """
+    Generate an embedding using Ollama.
+
+    Uses a reusable HTTP session and shorter connection timeout.
+    """
+
+    text = str(text).strip()
+
+    if not text:
+        return []
+
+    response = _session.post(
+        f"{OLLAMA_HOST}/api/embeddings",
+        json={
+            "model": OLLAMA_EMBED_MODEL,
+            "prompt": text
+        },
+        timeout=(2, 10)
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    embedding = data.get("embedding")
+
+    if not embedding:
+        raise RuntimeError(
+            "Ollama returned an empty embedding."
+        )
+
+    return embedding
+
+
+# ============================================================
+# RAG RETRIEVAL
+# ============================================================
+
+def retrieve(query: str, k: int = 3):
+    """
+    Retrieve the most relevant policy chunks.
+
+    Default k reduced from 5 -> 3.
+
+    This reduces:
+        - Chroma processing
+        - Prompt size
+        - LLM input size
+        - LLM generation time
+    """
+
+    query = str(query).strip()
+
+    if not query:
+        return []
+
+    collection = _get_collection()
+
+    embedding = embed(query)
+
+    # Never ask for more documents than necessary.
+    k = max(1, min(int(k), 3))
+
+    result = collection.query(
+        query_embeddings=[embedding],
+        n_results=k,
+        include=[
+            "documents",
+            "metadatas",
+            "distances"
+        ]
+    )
+
+    documents = result.get("documents") or [[]]
+    metadatas = result.get("metadatas") or [[]]
+    distances = result.get("distances") or [[]]
+
+    docs = documents[0] if documents else []
+    metas = metadatas[0] if metadatas else []
+    dists = distances[0] if distances else []
+
+    rows = []
+
+    for index, document in enumerate(docs):
+
+        if not document:
+            continue
+
+        metadata = (
+            metas[index]
+            if index < len(metas) and metas[index]
+            else {}
+        )
+
+        distance = (
+            dists[index]
+            if index < len(dists)
+            else None
+        )
+
+        rows.append({
+            "text": str(document),
+            "metadata": metadata,
+            "distance": distance
+        })
+
+    return rows
+
+
+# ============================================================
+# FAST RAG AVAILABILITY CHECK
+# ============================================================
+
+def rag_available() -> bool:
+    """
+    Check whether the Chroma collection can be opened.
+
+    IMPORTANT:
+    This does NOT perform an embedding request.
+
+    This makes /api/health much faster.
+    """
+
+    try:
+        collection = _get_collection()
+
+        # collection.count() is local and cheap.
+        collection.count()
+
+        return True
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# POLICY DOCUMENT LIST
+# ============================================================
+
+def list_policy_documents(limit=100):
+
+    collection = _get_collection()
+
+    result = collection.get(
+        include=[
+            "documents",
+            "metadatas"
+        ]
+    )
+
+    documents = result.get("documents") or []
+    metadatas = result.get("metadatas") or []
+
+    rows = []
+    seen = set()
+
+    limit = max(
+        1,
+        min(int(limit), 200)
+    )
+
+    for i, text in enumerate(
+        documents[:limit]
+    ):
+
+        meta = (
+            metadatas[i]
+            if i < len(metadatas)
+            and metadatas[i]
+            else {}
+        )
+
+        source = str(
+            meta.get("source")
+            or meta.get("file_name")
+            or "RAG document"
+        )
+
+        page = meta.get(
+            "page",
+            meta.get("page_label")
+        )
+
+        key = (
+            source,
+            page,
+            text
+        )
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        first_line = next(
+            (
+                line.strip()
+                for line in str(text).splitlines()
+                if line.strip()
+            ),
+            "Policy evidence"
+        )
+
+        low = str(text).lower()
+
+        if "authorization" in low:
+            category = "Authorization"
+
+        elif "eligib" in low:
+            category = "Eligibility"
+
+        elif "documentation" in low:
+            category = "Documentation"
+
+        elif "coverage" in low:
+            category = "Coverage"
+
+        elif "medical necessity" in low:
+            category = "Medical necessity"
+
+        else:
+            category = "General policy"
+
+        rows.append({
+            "rule_name": first_line[:120],
+            "category": category,
+            "source": source.replace(
+                "documents/",
+                ""
+            ),
+            "page": page,
+            "status": "RAG indexed",
+            "text": str(text)[:1200]
+        })
+
+    return rows

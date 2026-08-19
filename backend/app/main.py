@@ -1,0 +1,915 @@
+import json
+import uuid
+from datetime import date
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from .config import FRONTEND_DIR
+from .risk_model import predict
+from . import db
+from .rag import (
+    retrieve,
+    list_policy_documents,
+    rag_available
+)
+
+from .llm import (
+    chat,
+    chat_stream,
+    is_ollama_available,
+    model_available,
+    warm_up
+)
+
+
+# ============================================================
+# APP
+# ============================================================
+
+app = FastAPI(
+    title="ClaimGuard AI API",
+    version="2.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============================================================
+# STARTUP - WARM UP OLLAMA
+# ============================================================
+
+@app.on_event("startup")
+def _startup():
+    warm_up()
+
+
+# ============================================================
+# AUTH MODELS
+# ============================================================
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class RegisterRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+    role: str = "provider"
+
+
+# ============================================================
+# CLAIM MODEL
+# ============================================================
+
+class ClaimRequest(BaseModel):
+    patient_id: str | None = None
+    patient_name: str | None = None
+    patient_age: int = Field(default=0, ge=0, le=120)
+
+    date_of_birth: date | None = None
+    gender: str | None = None
+
+    insurance: str | None = None
+    insurance_type: str | None = None
+    payer: str | None = None
+    member_id: str | None = None
+    policy_number: str | None = None
+    plan_type: str | None = None
+
+    diagnosis: str | None = None
+    diagnosis_code: str | None = None
+
+    procedure: str | None = None
+    procedure_name: str | None = None
+    procedure_code: str | None = None
+
+    place: str | None = None
+    place_of_service: str | None = None
+    service_date: date | None = None
+
+    amount: float = 0
+    claim_amount: float | None = None
+
+    provider_id: str | None = None
+    facility: str | None = None
+
+    previous_denials: int = 0
+    claim_type: str = "Outpatient"
+
+    authorization: str | None = None
+    prior_authorization: str | None = None
+
+    documentation: str | None = None
+    documentation_complete: str | None = None
+
+    eligibility: str | None = None
+    insurance_eligibility: str | None = None
+    eligibilityStatus: str | None = None
+
+    medical_necessity: str = "Yes"
+    provider_network_status: str = "In-Network"
+    required_referral: str = "No"
+    coding_valid: str = "Yes"
+    duplicate_claim: str = "No"
+    coverage_status: str = "Covered"
+
+    # Optional result passed by the frontend so the explanation endpoint
+    # does not run the ML model a second time for the same claim.
+    analysis_risk_percent: float | None = None
+    analysis_risk_level: str | None = None
+    analysis_risk_factors: list | None = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    session_id: str | None = None
+    claim: dict | None = None
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def _payload(req: ClaimRequest):
+    return req.model_dump(mode="json")
+
+
+def _sse(payload: dict) -> str:
+    """
+    Format a dict as a single Server-Sent Events message.
+    """
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _build_chat_prompt(user_message: str, claim: dict):
+    """
+    Shared logic for both /api/chat and /api/chat/stream:
+    decides whether this is a policy question, runs RAG retrieval
+    if so, and returns (system_prompt, user_prompt, sources, is_policy_question).
+    """
+
+    policy_terms = (
+        "claim", "policy", "coverage", "covered", "denied",
+        "denial", "deductible", "authorization", "eligibility",
+        "documentation", "medical necessity", "procedure",
+        "diagnosis", "payer", "insurance", "referral",
+        "network", "coding", "risk", "fraud", "appeal"
+    )
+    is_policy_question = bool(claim) or any(
+        term in user_message.lower() for term in policy_terms
+    )
+
+    sources = []
+    context = ""
+
+    if is_policy_question:
+        query = user_message
+        if claim:
+            query += (
+                f"\nCurrent claim:"
+                f" diagnosis={claim.get('diagnosis_code', claim.get('diagnosis'))},"
+                f" procedure={claim.get('procedure_code', claim.get('procedureCode'))},"
+                f" authorization={claim.get('prior_authorization', claim.get('authorization'))},"
+                f" documentation={claim.get('documentation_complete', claim.get('documentation'))},"
+                f" eligibility={claim.get('insurance_eligibility', claim.get('eligibility'))}."
+            )
+
+        try:
+            sources = retrieve(query, 1)
+            context = "\n\n--- Policy source ---\n".join(
+                x["text"] for x in sources
+            )
+        except Exception as e:
+            print(f"[Claimy RAG ERROR] {type(e).__name__}: {e}", flush=True)
+            context = ""
+
+    if is_policy_question:
+        system_prompt = """You are Claimy, the AI assistant for ClaimGuard.
+Answer the user's insurance-claim question using the supplied policy context.
+Do not invent policy rules. If the policy context does not contain the answer,
+say that the available policy documents do not provide enough information.
+If a current claim is supplied, use it to explain the claim specifically.
+Be concise but helpful (1-3 sentences)."""
+        user_prompt = f"Question: {user_message}\n\nPolicy context:\n{context or '[No policy context was retrieved.]'}"
+    else:
+        system_prompt = """You are Claimy, the friendly AI assistant for ClaimGuard.
+You can have normal conversations and answer general questions.
+For casual greetings, respond naturally and warmly.
+Do not pretend that every question is an insurance question.
+Keep simple conversational replies concise."""
+        user_prompt = user_message
+
+    return system_prompt, user_prompt, sources, is_policy_question
+
+
+# ============================================================
+# HEALTH
+# ============================================================
+
+@app.get("/api/health")
+def health():
+
+    result = {
+        "api": "ok",
+        "mysql": False,
+        "rag": False,
+        "ollama": False,
+        "ollama_chat_model": False,
+        "ollama_embed_model": False,
+        "rag_documents": 0
+    }
+
+    # -----------------------------
+    # MySQL
+    # -----------------------------
+    try:
+        result["mysql"] = db.health()
+    except Exception:
+        result["mysql"] = False
+
+    # -----------------------------
+    # ChromaDB
+    # -----------------------------
+    try:
+        result["rag"] = rag_available()
+        if result["rag"]:
+            from .rag import _get_collection
+            result["rag_documents"] = _get_collection().count()
+    except Exception:
+        result["rag"] = False
+
+    # -----------------------------
+    # Ollama
+    # -----------------------------
+    try:
+        result["ollama"] = is_ollama_available()
+        if result["ollama"]:
+            result["ollama_chat_model"] = model_available("llama3.2")
+            result["ollama_embed_model"] = model_available("nomic-embed-text")
+    except Exception:
+        result["ollama"] = False
+
+    return result
+
+
+# ============================================================
+# AUTH - REGISTER
+# ============================================================
+
+@app.post("/api/auth/register")
+def register(req: RegisterRequest):
+
+    full_name = req.full_name.strip()
+    email = req.email.strip().lower()
+    password = req.password
+
+    if not full_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Full name is required."
+        )
+
+    if not email:
+        raise HTTPException(
+            status_code=400,
+            detail="Email is required."
+        )
+
+    if "@" not in email:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid email address."
+        )
+
+    if not password:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is required."
+        )
+
+    if len(password) < 6:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must contain at least 6 characters."
+        )
+
+    try:
+
+        # Check whether email already exists
+        existing = db.get_user_by_email(email)
+
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists."
+            )
+
+        user = db.create_user(
+            full_name=full_name,
+            email=email,
+            password=password,
+            role=req.role
+        )
+
+        return {
+            "success": True,
+            "message": "Account created successfully.",
+            "user": user
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        error_text = str(e)
+
+        if (
+            "Duplicate" in error_text
+            or "duplicate" in error_text
+            or "1062" in error_text
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists."
+            )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database error: {error_text}"
+        )
+
+
+# ============================================================
+# AUTH - LOGIN
+# ============================================================
+
+@app.post("/api/auth/login")
+def login(req: LoginRequest):
+
+    email = req.email.strip().lower()
+    password = req.password
+
+    if not email:
+        raise HTTPException(
+            status_code=400,
+            detail="Email is required."
+        )
+
+    if not password:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is required."
+        )
+
+    try:
+
+        user = db.authenticate_user(
+            email=email,
+            password=password
+        )
+
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid email or password."
+            )
+
+        return {
+            "success": True,
+            "message": "Login successful.",
+            "user": user
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database authentication failed: {str(e)}"
+        )
+
+
+# ============================================================
+# CURRENT USER
+# ============================================================
+
+@app.get("/api/auth/me")
+def current_user():
+
+    return {
+        "authenticated": False,
+        "message": "Authentication is handled by the frontend session."
+    }
+
+
+# ============================================================
+# PREDICTION
+# ============================================================
+
+@app.post("/api/predict")
+def api_predict(req: ClaimRequest):
+
+    payload = _payload(req)
+
+    try:
+        data, result = predict(payload)
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Model prediction failed: {str(e)}"
+        )
+
+    claim_id = f"CLM-{uuid.uuid4().hex[:8].upper()}"
+
+    result["claim_id"] = claim_id
+
+    try:
+
+        db.save_claim(
+            claim_id,
+            payload,
+            result
+        )
+
+    except Exception as e:
+
+        result["database_warning"] = str(e)
+
+    return result
+
+
+# ============================================================
+# CLAIM ANALYSIS
+# ============================================================
+
+@app.post("/api/claim/analyze")
+def analyze(req: ClaimRequest):
+
+    payload = _payload(req)
+
+    try:
+
+        data, result = predict(payload)
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Model prediction failed: {str(e)}"
+        )
+
+    claim_id = (
+        f"CLM-{uuid.uuid4().hex[:8].upper()}"
+    )
+
+    result["claim_id"] = claim_id
+
+    try:
+
+        db.save_claim(
+            claim_id,
+            payload,
+            result
+        )
+
+    except Exception as e:
+
+        result["database_warning"] = str(e)
+
+    return {
+        **result,
+        "ai_pending": True,
+        "answer": "",
+        "sources": []
+    }
+
+
+# ============================================================
+# EXPLAIN
+# ============================================================
+
+@app.post("/api/claim/explain")
+def explain(req: ClaimRequest):
+
+    payload = _payload(req)
+
+    if req.analysis_risk_percent is not None:
+        result = {
+            "risk_percent": float(req.analysis_risk_percent),
+            "risk_level": req.analysis_risk_level or "Low",
+            "risk_factors": req.analysis_risk_factors or []
+        }
+        data = payload
+    else:
+        try:
+            data, result = predict(payload)
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Model prediction failed: {str(e)}"
+            )
+
+    query = (
+        f"claim denial {data.get('diagnosis_code', '')} "
+        f"{data.get('procedure_code', '')} "
+        f"authorization documentation eligibility coverage medical necessity"
+    )
+
+    sources = []
+    answer = ""
+
+    try:
+
+        sources = retrieve(query, 1)
+
+        context = "\n".join(
+            x["text"] for x in sources
+        )
+
+        answer = chat(
+            """Explain why a claim may be denied in 1-2 sentences.
+Use ONLY provided policy context.
+Keep risk percentage as stated.""",
+            f"""Risk: {result['risk_percent']}%\nFactors: {result['risk_factors']}\nPolicy: {context}"""
+        )
+
+    except Exception as e:
+        print(f"[ClaimGuard EXPLANATION WARNING] {type(e).__name__}: {e}", flush=True)
+        risk = float(result.get("risk_percent", 0) or 0)
+        factors = result.get("risk_factors") or []
+        names = []
+        for factor in factors[:3]:
+            name = factor if isinstance(factor, str) else factor.get("name")
+            if name and "no material" not in str(name).lower():
+                names.append(str(name))
+
+        if names:
+            answer = (
+                f"The claim has a {risk:.0f}% denial risk. "
+                f"The main factors identified are {', '.join(names)}. "
+                "Review these items before submission."
+            )
+        elif risk < 30:
+            answer = f"The claim has a low denial risk ({risk:.0f}%) and no material risk factors were identified."
+        else:
+            answer = f"The claim has a {risk:.0f}% denial risk. Review the recommended actions before submission."
+
+        return {
+            "success": True,
+            "answer": answer,
+            "sources": [
+                {"text": x["text"], "metadata": x["metadata"]}
+                for x in sources
+            ],
+            "ai_warning": str(e),
+            "fallback": True
+        }
+
+    return {
+        "success": True,
+        "answer": answer,
+        "sources": [
+            {
+                "text": x["text"],
+                "metadata": x["metadata"]
+            }
+            for x in sources
+        ]
+    }
+
+
+# ============================================================
+# CHAT (non-streaming - kept as a fallback)
+# ============================================================
+
+@app.post("/api/chat")
+def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
+
+    session = req.session_id or uuid.uuid4().hex
+    user_message = (req.message or "").strip()
+
+    if not user_message:
+        raise HTTPException(status_code=400, detail="Message is required.")
+
+    claim = req.claim or {}
+
+    system_prompt, user_prompt, sources, is_policy_question = _build_chat_prompt(
+        user_message, claim
+    )
+
+    try:
+        answer = chat(system_prompt, user_prompt)
+    except Exception as e:
+        print(f"[Claimy Ollama ERROR] {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(
+            status_code=503,
+            detail=f"AI assistant unavailable: {str(e)}"
+        )
+
+    if not answer:
+        raise HTTPException(
+            status_code=503,
+            detail="Ollama returned an empty response."
+        )
+
+    background_tasks.add_task(db.save_chat, session, "user", user_message)
+    background_tasks.add_task(db.save_chat, session, "assistant", answer)
+
+    return {
+        "session_id": session,
+        "answer": answer,
+        "sources": [
+            {
+                "text": x["text"],
+                "metadata": x["metadata"],
+                "distance": x.get("distance")
+            }
+            for x in sources
+        ],
+        "mode": "rag" if is_policy_question else "chat"
+    }
+
+
+# ============================================================
+# CHAT - STREAMING (SSE)
+# ============================================================
+
+@app.post("/api/chat/stream")
+def api_chat_stream(req: ChatRequest):
+
+    session = req.session_id or uuid.uuid4().hex
+    user_message = (req.message or "").strip()
+
+    if not user_message:
+        raise HTTPException(status_code=400, detail="Message is required.")
+
+    claim = req.claim or {}
+
+    # RAG retrieval happens before the stream opens - it's fast (1 chunk)
+    # and the frontend needs sources up front anyway.
+    system_prompt, user_prompt, sources, is_policy_question = _build_chat_prompt(
+        user_message, claim
+    )
+
+    serialized_sources = [
+        {
+            "text": x["text"],
+            "metadata": x["metadata"],
+            "distance": x.get("distance")
+        }
+        for x in sources
+    ]
+
+    def event_generator():
+
+        full_answer = ""
+
+        try:
+            yield _sse({
+                "type": "start",
+                "session_id": session,
+                "sources": serialized_sources,
+                "mode": "rag" if is_policy_question else "chat"
+            })
+
+            for piece in chat_stream(system_prompt, user_prompt):
+                full_answer += piece
+                yield _sse({"type": "chunk", "text": piece})
+
+            if not full_answer:
+                yield _sse({
+                    "type": "error",
+                    "detail": "Ollama returned an empty response."
+                })
+            else:
+                yield _sse({"type": "done"})
+
+        except Exception as e:
+            print(f"[Claimy STREAM ERROR] {type(e).__name__}: {e}", flush=True)
+            yield _sse({"type": "error", "detail": str(e)})
+
+        finally:
+            if full_answer:
+                try:
+                    db.save_chat(session, "user", user_message)
+                    db.save_chat(session, "assistant", full_answer)
+                except Exception as e:
+                    print(f"[Claimy CHAT HISTORY WARNING] {type(e).__name__}: {e}", flush=True)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
+# ============================================================
+# POLICY RULES
+# ============================================================
+
+@app.get("/api/policy/rules")
+def policy_rules(limit: int = 100):
+
+    try:
+
+        return {
+            "rules": list_policy_documents(
+                max(1, min(int(limit), 200))
+            )
+        }
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=503,
+            detail=f"RAG policy store unavailable: {str(e)}"
+        )
+
+
+# ============================================================
+# CLAIM UPDATE (Fix Claim — corrects and re-scores in place)
+# ============================================================
+
+@app.put("/api/claims/{claim_id}")
+def update_claim(claim_id: str, req: ClaimRequest):
+
+    payload = _payload(req)
+
+    try:
+
+        data, result = predict(payload)
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Model prediction failed: {str(e)}"
+        )
+
+    result["claim_id"] = claim_id
+
+    try:
+
+        updated = db.update_claim(
+            claim_id,
+            payload,
+            result
+        )
+
+        if not updated:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Claim {claim_id} was not found."
+            )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL unavailable: {str(e)}"
+        )
+
+    return {
+        **result,
+        "ai_pending": True,
+        "answer": "",
+        "sources": []
+    }
+
+
+# ============================================================
+# CLAIM LIST
+# ============================================================
+
+@app.get("/api/claims")
+def claims(limit: int = 50):
+
+    try:
+
+        return {
+            "claims": db.list_claims(
+                max(1, min(int(limit), 200))
+            )
+        }
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL unavailable: {str(e)}"
+        )
+
+
+# ============================================================
+# CLAIM DETAIL
+# ============================================================
+
+@app.get("/api/claims/{claim_id}")
+def claim_detail(claim_id: str):
+
+    try:
+
+        row = db.get_claim(claim_id)
+
+        if not row:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Claim not found"
+            )
+
+        return row
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL unavailable: {str(e)}"
+        )
+
+
+# ============================================================
+# FRONTEND - LOGIN PAGE
+# ============================================================
+
+@app.get("/")
+def index():
+
+    login_page = FRONTEND_DIR / "login.html"
+
+    if login_page.is_file():
+        return FileResponse(login_page)
+
+    raise HTTPException(
+        status_code=404,
+        detail="login.html not found"
+    )
+
+
+# ============================================================
+# DASHBOARD
+# ============================================================
+
+@app.get("/dashboard")
+def dashboard():
+
+    dashboard_page = FRONTEND_DIR / "index.html"
+
+    if dashboard_page.is_file():
+        return FileResponse(dashboard_page)
+
+    raise HTTPException(
+        status_code=404,
+        detail="Dashboard not found"
+    )
+
+
+# ============================================================
+# STATIC FRONTEND FILES
+# ============================================================
+
+@app.get("/{path:path}")
+def frontend(path: str):
+
+    if not path:
+        return index()
+
+    target = FRONTEND_DIR / path
+
+    if target.is_file():
+        return FileResponse(target)
+
+    login_page = FRONTEND_DIR / "login.html"
+
+    if login_page.is_file():
+        return FileResponse(login_page)
+
+    raise HTTPException(
+        status_code=404,
+        detail="Frontend file not found"
+    )
