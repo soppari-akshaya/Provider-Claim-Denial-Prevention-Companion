@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import tempfile
 from urllib.parse import urlparse, parse_qs, unquote
 from dotenv import load_dotenv
 
@@ -100,8 +101,20 @@ else:
     )
 
 DB_SSL_MODE = _get_env("DB_SSL_MODE", "MYSQL_SSL_MODE", default=_parsed_ssl_mode).upper()
-DB_SSL_CA = _get_env("DB_SSL_CA", "MYSQL_SSL_CA", default="")
+DB_SSL_CA = _get_env("DB_SSL_CA", "MYSQL_SSL_CA", default="").strip().strip('"').strip("'")
+DB_SSL_CA_PEM = _get_env("DB_SSL_CA_PEM", default="").strip()
+
+if not DB_SSL_CA and DB_SSL_CA_PEM:
+    _ca_path = Path(tempfile.gettempdir()) / "claimguard_db_ca.pem"
+    _ca_path.write_text(DB_SSL_CA_PEM.replace("\\n", "\n"), encoding="utf-8")
+    DB_SSL_CA = str(_ca_path)
+
 DB_SSL = _get_bool_env("DB_SSL", default=bool(DB_SSL_CA or DB_SSL_MODE in {"REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"}))
+DB_SSL_VERIFY_IDENTITY = _get_bool_env(
+    "DB_SSL_VERIFY_IDENTITY",
+    default=bool(DB_SSL_CA and DB_SSL_MODE != "REQUIRED"),
+)
+DB_USE_PURE = _get_bool_env("DB_USE_PURE", default=True)
 
 # Backwards-compatible aliases used across existing modules/scripts
 MYSQL_HOST = DB_HOST

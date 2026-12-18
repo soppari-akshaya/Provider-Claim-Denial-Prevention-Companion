@@ -1,3 +1,4 @@
+from pathlib import Path
 import bcrypt
 import json
 import mysql.connector
@@ -11,16 +12,18 @@ from .config import (
     DB_SSL,
     DB_SSL_CA,
     DB_SSL_MODE,
+    DB_SSL_VERIFY_IDENTITY,
+    DB_USE_PURE,
     SCHEMA_PATH,
 )
 
 
 class DatabaseConnectionError(RuntimeError):
-    """Raised when MySQL configuration, connectivity, or schema setup fails."""
+    """Raised when MySQL/TiDB configuration, connectivity, or schema setup fails."""
 
 
 def format_db_error(exc: Exception) -> str:
-    """Translate MySQL connector errors into clear, credential-safe messages."""
+    """Translate MySQL/TiDB connector errors into clear, credential-safe messages."""
     if isinstance(exc, DatabaseConnectionError):
         return str(exc)
 
@@ -28,40 +31,52 @@ def format_db_error(exc: Exception) -> str:
 
     if errno == 1045:
         password_hint = (
-            "Check that DB_USER and DB_PASSWORD match your MySQL credentials."
+            "Check that DB_USER and DB_PASSWORD match your database credentials."
             if DB_PASSWORD
             else "DB_PASSWORD is currently empty; set DB_PASSWORD in your environment or .env file."
         )
         return (
-            f"MySQL access denied for user '{DB_USER}'@'{DB_HOST}'. "
+            f"Database access denied for user '{DB_USER}'@'{DB_HOST}'. "
             f"{password_hint}"
         )
 
     if errno == 1044:
         return (
-            f"MySQL user '{DB_USER}' does not have access to database '{DB_NAME}'. "
+            f"Database user '{DB_USER}' does not have access to database '{DB_NAME}'. "
             "Grant privileges or check DB_NAME."
         )
 
     if errno == 1049:
         return (
-            f"MySQL database '{DB_NAME}' does not exist. "
+            f"Database '{DB_NAME}' does not exist. "
             "Run 'python backend/scripts/init_db.py' or execute backend/database/schema.sql."
         )
 
     if errno == 1146:
         return (
-            f"Required tables are missing in MySQL database '{DB_NAME}'. "
+            f"Required tables are missing in database '{DB_NAME}'. "
             "Run 'python backend/scripts/init_db.py' or execute backend/database/schema.sql."
+        )
+
+    if errno == 2026:
+        return (
+            f"TLS/SSL connection to {DB_HOST}:{DB_PORT} failed. "
+            "Verify DB_SSL_CA points to a valid CA certificate (e.g., TiDB Cloud isrgrootx1.pem)."
+        )
+
+    if errno == 2059:
+        return (
+            f"Authentication plugin error connecting to {DB_HOST}:{DB_PORT}. "
+            "Ensure DB_USE_PURE=true is enabled for mysql_native_password compatibility."
         )
 
     if errno in (2002, 2003, 2005):
         return (
-            f"Unable to connect to MySQL server at {DB_HOST}:{DB_PORT}. "
-            "Ensure MySQL is running and DB_HOST/DB_PORT are configured correctly."
+            f"Unable to connect to database server at {DB_HOST}:{DB_PORT}. "
+            "Ensure the database is reachable and DB_HOST/DB_PORT are configured correctly."
         )
 
-    return f"MySQL error: {exc}"
+    return f"Database error: {exc}"
 
 
 # ============================================================
@@ -88,15 +103,23 @@ def _build_conn_config(database: bool = True) -> dict:
         "port": DB_PORT,
         "user": DB_USER,
         "password": DB_PASSWORD,
-        "connection_timeout": 8,
+        "connection_timeout": 10,
+        "use_pure": DB_USE_PURE,
     }
 
     if database:
         config["database"] = DB_NAME
 
     if DB_SSL_CA:
-        config["ssl_ca"] = DB_SSL_CA
+        ca_file = Path(DB_SSL_CA)
+        if not ca_file.is_file():
+            raise DatabaseConnectionError(
+                f"SSL CA certificate file not found at '{DB_SSL_CA}'. Check DB_SSL_CA in .env or environment variables."
+            )
+        config["ssl_ca"] = str(ca_file)
         config["ssl_verify_cert"] = True
+        if DB_SSL_VERIFY_IDENTITY:
+            config["ssl_verify_identity"] = True
     elif DB_SSL or DB_SSL_MODE in {"REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY", "PREFERRED"}:
         config["ssl_disabled"] = False
         if DB_SSL_MODE in {"VERIFY_CA", "VERIFY_IDENTITY"}:

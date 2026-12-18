@@ -3,7 +3,7 @@ services:
     name: provider-claim-denial-companion
     runtime: python
     plan: free
-    buildCommand: pip install -r backend/requirements.txt && python backend/scripts/train_model.py
+    buildCommand: pip install -r requirements.txt && python backend/scripts/train_model.py
     startCommand: gunicorn -k uvicorn.workers.UvicornWorker app.main:app --chdir backend --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     healthCheckPath: /api/health
     envVars:
@@ -12,15 +12,19 @@ services:
       - key: DB_HOST
         sync: false
       - key: DB_PORT
-        value: "3306"
+        value: "4000"
       - key: DB_USER
         sync: false
       - key: DB_PASSWORD
         sync: false
       - key: DB_NAME
         value: provider_claim_system
+      - key: DB_SSL_CA
+        value: /etc/ssl/certs/ca-certificates.crt
       - key: DB_SSL_MODE
-        value: REQUIRED
+        value: VERIFY_IDENTITY
+      - key: DB_USE_PURE
+        value: "true"
       - key: AI_ENABLED
         value: "false"
       - key: RAG_COLLECTION
