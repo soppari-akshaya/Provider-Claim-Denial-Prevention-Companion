@@ -7,7 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .config import FRONTEND_DIR
+from .config import (
+    AI_PROVIDER,
+    FRONTEND_DIR,
+    OLLAMA_EMBED_MODEL,
+    OLLAMA_MODEL,
+    PORT,
+)
 from .risk_model import predict
 from . import db
 from .rag import (
@@ -19,6 +25,8 @@ from .rag import (
 from .llm import (
     chat,
     chat_stream,
+    is_ai_enabled,
+    is_llm_available,
     is_ollama_available,
     model_available,
     warm_up
@@ -49,6 +57,10 @@ app.add_middleware(
 
 @app.on_event("startup")
 def _startup():
+    try:
+        db.ensure_database_initialized()
+    except Exception as exc:
+        print(f"[ClaimGuard DB WARNING] {exc}", flush=True)
     warm_up()
 
 
@@ -213,6 +225,26 @@ Keep simple conversational replies concise."""
     return system_prompt, user_prompt, sources, is_policy_question
 
 
+def _chat_fallback_answer(user_message: str, sources: list, claim: dict) -> str:
+    """Provide a deterministic response when external AI chat is disabled."""
+    if sources:
+        snippet = " ".join(str(sources[0].get("text", "")).split())[:320]
+        source_name = (sources[0].get("metadata") or {}).get("source") or "policy guidelines"
+        return (
+            f"External AI chat is currently disabled, but here is the closest policy reference "
+            f"({source_name}): {snippet}"
+        )
+    if claim:
+        return (
+            "External AI chat is currently disabled. Review the ML risk score, readiness flags, "
+            "and policy rules panel for claim recommendations."
+        )
+    return (
+        "External AI chat is currently disabled in this deployment. "
+        "Claim denial risk prediction, readiness checks, and policy rule lookup remain active."
+    )
+
+
 # ============================================================
 # HEALTH
 # ============================================================
@@ -224,6 +256,9 @@ def health():
         "api": "ok",
         "mysql": False,
         "rag": False,
+        "ai_enabled": is_ai_enabled(),
+        "ai_provider": AI_PROVIDER,
+        "llm_available": False,
         "ollama": False,
         "ollama_chat_model": False,
         "ollama_embed_model": False,
@@ -235,8 +270,9 @@ def health():
     # -----------------------------
     try:
         result["mysql"] = db.health()
-    except Exception:
+    except Exception as exc:
         result["mysql"] = False
+        result["mysql_error"] = db.format_db_error(exc)
 
     # -----------------------------
     # ChromaDB
@@ -250,14 +286,17 @@ def health():
         result["rag"] = False
 
     # -----------------------------
-    # Ollama
+    # AI / Ollama
     # -----------------------------
     try:
-        result["ollama"] = is_ollama_available()
-        if result["ollama"]:
-            result["ollama_chat_model"] = model_available("llama3.2")
-            result["ollama_embed_model"] = model_available("nomic-embed-text")
+        result["llm_available"] = is_llm_available()
+        if AI_PROVIDER == "ollama":
+            result["ollama"] = is_ollama_available()
+            if result["ollama"]:
+                result["ollama_chat_model"] = model_available(OLLAMA_MODEL)
+                result["ollama_embed_model"] = model_available(OLLAMA_EMBED_MODEL)
     except Exception:
+        result["llm_available"] = False
         result["ollama"] = False
 
     return result
@@ -286,7 +325,7 @@ def register(req: RegisterRequest):
             detail="Email is required."
         )
 
-    if "@" not in email:
+    if "@" not in email or "." not in email.split("@", 1)[1]:
         raise HTTPException(
             status_code=400,
             detail="Please enter a valid email address."
@@ -331,6 +370,14 @@ def register(req: RegisterRequest):
     except HTTPException:
         raise
 
+    except ValueError as e:
+        msg = str(e)
+        status = 409 if "already exists" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg)
+
+    except db.DatabaseConnectionError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
     except Exception as e:
 
         error_text = str(e)
@@ -347,7 +394,7 @@ def register(req: RegisterRequest):
 
         raise HTTPException(
             status_code=500,
-            detail=f"Database error: {error_text}"
+            detail=f"Database error: {db.format_db_error(e)}"
         )
 
 
@@ -395,11 +442,14 @@ def login(req: LoginRequest):
     except HTTPException:
         raise
 
+    except db.DatabaseConnectionError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
     except Exception as e:
 
         raise HTTPException(
             status_code=500,
-            detail=f"Database authentication failed: {str(e)}"
+            detail=f"Database authentication failed: {db.format_db_error(e)}"
         )
 
 
@@ -504,6 +554,26 @@ def analyze(req: ClaimRequest):
 # EXPLAIN
 # ============================================================
 
+def _build_fallback_explanation(result: dict) -> str:
+    risk = float(result.get("risk_percent", 0) or 0)
+    factors = result.get("risk_factors") or []
+    names = []
+    for factor in factors[:3]:
+        name = factor if isinstance(factor, str) else factor.get("name")
+        if name and "no material" not in str(name).lower():
+            names.append(str(name))
+
+    if names:
+        return (
+            f"The claim has a {risk:.0f}% denial risk. "
+            f"The main factors identified are {', '.join(names)}. "
+            "Review these items before submission."
+        )
+    if risk < 30:
+        return f"The claim has a low denial risk ({risk:.0f}%) and no material risk factors were identified."
+    return f"The claim has a {risk:.0f}% denial risk. Review the recommended actions before submission."
+
+
 @app.post("/api/claim/explain")
 def explain(req: ClaimRequest):
 
@@ -532,71 +602,59 @@ def explain(req: ClaimRequest):
     )
 
     sources = []
-    answer = ""
+    try:
+        sources = retrieve(query, 1)
+    except Exception:
+        sources = []
+
+    serialized_sources = [
+        {"text": x["text"], "metadata": x["metadata"]}
+        for x in sources
+    ]
+
+    if not is_ai_enabled():
+        return {
+            "success": True,
+            "answer": _build_fallback_explanation(result),
+            "sources": serialized_sources,
+            "fallback": True,
+        }
 
     try:
-
-        sources = retrieve(query, 1)
-
-        context = "\n".join(
-            x["text"] for x in sources
-        )
-
+        context = "\n".join(x["text"] for x in sources)
         answer = chat(
             """Explain why a claim may be denied in 1-2 sentences.
 Use ONLY provided policy context.
 Keep risk percentage as stated.""",
             f"""Risk: {result['risk_percent']}%\nFactors: {result['risk_factors']}\nPolicy: {context}"""
         )
-
     except Exception as e:
         print(f"[ClaimGuard EXPLANATION WARNING] {type(e).__name__}: {e}", flush=True)
-        risk = float(result.get("risk_percent", 0) or 0)
-        factors = result.get("risk_factors") or []
-        names = []
-        for factor in factors[:3]:
-            name = factor if isinstance(factor, str) else factor.get("name")
-            if name and "no material" not in str(name).lower():
-                names.append(str(name))
-
-        if names:
-            answer = (
-                f"The claim has a {risk:.0f}% denial risk. "
-                f"The main factors identified are {', '.join(names)}. "
-                "Review these items before submission."
-            )
-        elif risk < 30:
-            answer = f"The claim has a low denial risk ({risk:.0f}%) and no material risk factors were identified."
-        else:
-            answer = f"The claim has a {risk:.0f}% denial risk. Review the recommended actions before submission."
-
         return {
             "success": True,
-            "answer": answer,
-            "sources": [
-                {"text": x["text"], "metadata": x["metadata"]}
-                for x in sources
-            ],
+            "answer": _build_fallback_explanation(result),
+            "sources": serialized_sources,
             "ai_warning": str(e),
-            "fallback": True
+            "fallback": True,
         }
 
     return {
         "success": True,
         "answer": answer,
-        "sources": [
-            {
-                "text": x["text"],
-                "metadata": x["metadata"]
-            }
-            for x in sources
-        ]
+        "sources": serialized_sources,
     }
 
 
 # ============================================================
 # CHAT (non-streaming - kept as a fallback)
 # ============================================================
+
+def _safe_save_chat(session_id: str, role: str, message: str):
+    try:
+        db.save_chat(session_id, role, message)
+    except Exception as exc:
+        print(f"[Claimy CHAT HISTORY WARNING] {type(exc).__name__}: {exc}", flush=True)
+
 
 @app.post("/api/chat")
 def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
@@ -613,23 +671,26 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
         user_message, claim
     )
 
-    try:
-        answer = chat(system_prompt, user_prompt)
-    except Exception as e:
-        print(f"[Claimy Ollama ERROR] {type(e).__name__}: {e}", flush=True)
-        raise HTTPException(
-            status_code=503,
-            detail=f"AI assistant unavailable: {str(e)}"
-        )
+    if not is_ai_enabled():
+        answer = _chat_fallback_answer(user_message, sources, claim)
+    else:
+        try:
+            answer = chat(system_prompt, user_prompt)
+        except Exception as e:
+            print(f"[Claimy LLM ERROR] {type(e).__name__}: {e}", flush=True)
+            raise HTTPException(
+                status_code=503,
+                detail=f"AI assistant unavailable: {str(e)}"
+            )
 
-    if not answer:
-        raise HTTPException(
-            status_code=503,
-            detail="Ollama returned an empty response."
-        )
+        if not answer:
+            raise HTTPException(
+                status_code=503,
+                detail="LLM returned an empty response."
+            )
 
-    background_tasks.add_task(db.save_chat, session, "user", user_message)
-    background_tasks.add_task(db.save_chat, session, "assistant", answer)
+    background_tasks.add_task(_safe_save_chat, session, "user", user_message)
+    background_tasks.add_task(_safe_save_chat, session, "assistant", answer)
 
     return {
         "session_id": session,
@@ -688,17 +749,22 @@ def api_chat_stream(req: ChatRequest):
                 "mode": "rag" if is_policy_question else "chat"
             })
 
-            for piece in chat_stream(system_prompt, user_prompt):
-                full_answer += piece
-                yield _sse({"type": "chunk", "text": piece})
-
-            if not full_answer:
-                yield _sse({
-                    "type": "error",
-                    "detail": "Ollama returned an empty response."
-                })
-            else:
+            if not is_ai_enabled():
+                full_answer = _chat_fallback_answer(user_message, sources, claim)
+                yield _sse({"type": "chunk", "text": full_answer})
                 yield _sse({"type": "done"})
+            else:
+                for piece in chat_stream(system_prompt, user_prompt):
+                    full_answer += piece
+                    yield _sse({"type": "chunk", "text": piece})
+
+                if not full_answer:
+                    yield _sse({
+                        "type": "error",
+                        "detail": "LLM returned an empty response."
+                    })
+                else:
+                    yield _sse({"type": "done"})
 
         except Exception as e:
             print(f"[Claimy STREAM ERROR] {type(e).__name__}: {e}", flush=True)
@@ -912,4 +978,14 @@ def frontend(path: str):
     raise HTTPException(
         status_code=404,
         detail="Frontend file not found"
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=PORT,
     )

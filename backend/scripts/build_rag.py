@@ -1,7 +1,9 @@
 from pathlib import Path
 import hashlib
+import os
 import requests
 import chromadb
+from dotenv import load_dotenv
 from pypdf import PdfReader
 
 
@@ -11,13 +13,14 @@ from pypdf import PdfReader
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = BACKEND_DIR.parent
+load_dotenv(PROJECT_ROOT / ".env")
 
 DOCUMENTS_DIR = PROJECT_ROOT / "rag" / "documents"
-RAG_DB = PROJECT_ROOT / "rag" / "chroma_db"
+RAG_DB = Path(os.getenv("RAG_DB_PATH", str(PROJECT_ROOT / "rag" / "chroma_db")))
 
-OLLAMA_HOST = "http://127.0.0.1:11434"
-EMBED_MODEL = "nomic-embed-text"
-COLLECTION_NAME = "insurance_policy"
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+COLLECTION_NAME = os.getenv("RAG_COLLECTION", "insurance_policy")
 
 
 # ============================================================

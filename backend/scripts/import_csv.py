@@ -1,5 +1,6 @@
 from pathlib import Path
 import pandas as pd
+from app.config import DB_NAME
 from app.db import get_conn
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -11,4 +12,4 @@ cur.execute('TRUNCATE TABLE training_claims')
 sql='INSERT INTO training_claims ('+','.join(COLS)+') VALUES ('+','.join(['%s']*len(COLS))+')'
 for row in df.itertuples(index=False, name=None): cur.execute(sql, tuple(row))
 conn.commit(); cur.close(); conn.close()
-print(f'Imported {len(df)} records into claimguard.training_claims')
+print(f'Imported {len(df)} records into {DB_NAME}.training_claims')

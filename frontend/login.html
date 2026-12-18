@@ -692,6 +692,11 @@ document.getElementById("registerForm").addEventListener("submit", async (event)
         registerMessage.className = "message error";
         return;
     }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue)) {
+        registerMessage.textContent = "Please enter a valid email address.";
+        registerMessage.className = "message error";
+        return;
+    }
     if (passwordValue.length < 6) {
         registerMessage.textContent = "Password must be at least 6 characters.";
         registerMessage.className = "message error";

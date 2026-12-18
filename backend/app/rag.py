@@ -1,12 +1,15 @@
-from pathlib import Path
 from functools import lru_cache
+import re
 import requests
 
 from .config import (
-    OLLAMA_HOST,
+    AI_ENABLED,
+    AI_PROVIDER,
+    OLLAMA_API_KEY,
     OLLAMA_EMBED_MODEL,
+    OLLAMA_HOST,
+    RAG_COLLECTION,
     RAG_DB,
-    RAG_COLLECTION
 )
 
 
@@ -28,11 +31,7 @@ _collection = None
 def _get_collection():
     """
     Load ChromaDB only once.
-
-    The collection is cached in memory so we don't repeatedly
-    initialize the Chroma client for every request.
     """
-
     global _client, _collection
 
     if _collection is None:
@@ -41,7 +40,6 @@ def _get_collection():
         _client = chromadb.PersistentClient(
             path=str(RAG_DB)
         )
-
         _collection = _client.get_collection(
             RAG_COLLECTION
         )
@@ -56,37 +54,75 @@ def _get_collection():
 @lru_cache(maxsize=128)
 def embed(text: str):
     """
-    Generate an embedding using Ollama.
-
-    Uses a reusable HTTP session and shorter connection timeout.
+    Generate an embedding using the configured Ollama endpoint.
+    (ChromaDB collection `insurance_policy` uses 768-dim nomic-embed-text vectors.)
     """
-
     text = str(text).strip()
-
     if not text:
         return []
 
+    if not AI_ENABLED or AI_PROVIDER != "ollama" or not OLLAMA_HOST:
+        raise RuntimeError(
+            "Embedding service is disabled or not using Ollama."
+        )
+
+    headers = (
+        {"Authorization": f"Bearer {OLLAMA_API_KEY}"}
+        if OLLAMA_API_KEY
+        else {}
+    )
     response = _session.post(
         f"{OLLAMA_HOST}/api/embeddings",
         json={
             "model": OLLAMA_EMBED_MODEL,
-            "prompt": text
+            "prompt": text,
         },
-        timeout=(2, 10)
+        headers=headers,
+        timeout=(2, 10),
     )
-
     response.raise_for_status()
-
     data = response.json()
-
     embedding = data.get("embedding")
-
     if not embedding:
-        raise RuntimeError(
-            "Ollama returned an empty embedding."
-        )
-
+        raise RuntimeError("Ollama returned an empty embedding.")
     return embedding
+
+
+def _keyword_retrieve(query: str, k: int = 1):
+    """
+    Local keyword fallback over ChromaDB policy chunks when vector
+    embeddings are disabled or unavailable (e.g. Render without Ollama).
+    """
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", str(query).lower())
+        if tok not in {"the", "and", "for", "with", "this", "that", "what", "claim"}
+    }
+    docs = list_policy_documents(limit=100)
+    if not docs:
+        return []
+
+    scored = []
+    for doc in docs:
+        haystack = f"{doc.get('rule_name', '')} {doc.get('category', '')} {doc.get('text', '')}".lower()
+        score = sum(1 for tok in tokens if tok in haystack)
+        scored.append((score, doc))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top = [doc for score, doc in scored[:k] if score > 0] or [scored[0][1]]
+
+    return [
+        {
+            "text": doc["text"],
+            "metadata": {
+                "source": doc.get("source"),
+                "page": doc.get("page"),
+                "retrieval": "keyword-fallback",
+            },
+            "distance": None,
+        }
+        for doc in top[:k]
+    ]
 
 
 # ============================================================
@@ -96,37 +132,25 @@ def embed(text: str):
 def retrieve(query: str, k: int = 3):
     """
     Retrieve the most relevant policy chunks.
-
-    Default k reduced from 5 -> 3.
-
-    This reduces:
-        - Chroma processing
-        - Prompt size
-        - LLM input size
-        - LLM generation time
+    Falls back to keyword matching over the local ChromaDB policy store
+    when embedding generation is disabled or unavailable.
     """
-
     query = str(query).strip()
-
     if not query:
         return []
 
-    collection = _get_collection()
-
-    embedding = embed(query)
-
-    # Never ask for more documents than necessary.
     k = max(1, min(int(k), 3))
 
-    result = collection.query(
-        query_embeddings=[embedding],
-        n_results=k,
-        include=[
-            "documents",
-            "metadatas",
-            "distances"
-        ]
-    )
+    try:
+        collection = _get_collection()
+        embedding = embed(query)
+        result = collection.query(
+            query_embeddings=[embedding],
+            n_results=k,
+            include=["documents", "metadatas", "distances"],
+        )
+    except Exception:
+        return _keyword_retrieve(query, k=k)
 
     documents = result.get("documents") or [[]]
     metadatas = result.get("metadatas") or [[]]
@@ -137,28 +161,15 @@ def retrieve(query: str, k: int = 3):
     dists = distances[0] if distances else []
 
     rows = []
-
     for index, document in enumerate(docs):
-
         if not document:
             continue
-
-        metadata = (
-            metas[index]
-            if index < len(metas) and metas[index]
-            else {}
-        )
-
-        distance = (
-            dists[index]
-            if index < len(dists)
-            else None
-        )
-
+        metadata = metas[index] if index < len(metas) and metas[index] else {}
+        distance = dists[index] if index < len(dists) else None
         rows.append({
             "text": str(document),
             "metadata": metadata,
-            "distance": distance
+            "distance": distance,
         })
 
     return rows
@@ -169,23 +180,11 @@ def retrieve(query: str, k: int = 3):
 # ============================================================
 
 def rag_available() -> bool:
-    """
-    Check whether the Chroma collection can be opened.
-
-    IMPORTANT:
-    This does NOT perform an embedding request.
-
-    This makes /api/health much faster.
-    """
-
+    """Check whether the Chroma collection can be opened."""
     try:
         collection = _get_collection()
-
-        # collection.count() is local and cheap.
         collection.count()
-
         return True
-
     except Exception:
         return False
 
@@ -195,99 +194,54 @@ def rag_available() -> bool:
 # ============================================================
 
 def list_policy_documents(limit=100):
-
     collection = _get_collection()
-
-    result = collection.get(
-        include=[
-            "documents",
-            "metadatas"
-        ]
-    )
+    result = collection.get(include=["documents", "metadatas"])
 
     documents = result.get("documents") or []
     metadatas = result.get("metadatas") or []
 
     rows = []
     seen = set()
+    limit = max(1, min(int(limit), 200))
 
-    limit = max(
-        1,
-        min(int(limit), 200)
-    )
-
-    for i, text in enumerate(
-        documents[:limit]
-    ):
-
-        meta = (
-            metadatas[i]
-            if i < len(metadatas)
-            and metadatas[i]
-            else {}
-        )
-
+    for i, text in enumerate(documents[:limit]):
+        meta = metadatas[i] if i < len(metadatas) and metadatas[i] else {}
         source = str(
             meta.get("source")
             or meta.get("file_name")
             or "RAG document"
         )
-
-        page = meta.get(
-            "page",
-            meta.get("page_label")
-        )
-
-        key = (
-            source,
-            page,
-            text
-        )
-
+        page = meta.get("page", meta.get("page_label"))
+        key = (source, page, text)
         if key in seen:
             continue
-
         seen.add(key)
 
         first_line = next(
-            (
-                line.strip()
-                for line in str(text).splitlines()
-                if line.strip()
-            ),
-            "Policy evidence"
+            (line.strip() for line in str(text).splitlines() if line.strip()),
+            "Policy evidence",
         )
-
         low = str(text).lower()
-
         if "authorization" in low:
             category = "Authorization"
-
         elif "eligib" in low:
             category = "Eligibility"
-
         elif "documentation" in low:
             category = "Documentation"
-
         elif "coverage" in low:
             category = "Coverage"
-
         elif "medical necessity" in low:
             category = "Medical necessity"
-
         else:
             category = "General policy"
 
         rows.append({
             "rule_name": first_line[:120],
             "category": category,
-            "source": source.replace(
-                "documents/",
-                ""
-            ),
+            "source": source.replace("documents/", ""),
             "page": page,
             "status": "RAG indexed",
-            "text": str(text)[:1200]
+            "text": str(text)[:1200],
         })
 
     return rows
