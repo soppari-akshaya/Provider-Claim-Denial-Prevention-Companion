@@ -38,6 +38,22 @@ def _openai_headers() -> dict:
     }
 
 
+def _ollama_error_message(response: requests.Response) -> str:
+    detail = ""
+    try:
+        detail = str((response.json() or {}).get("error") or "").strip()
+    except Exception:
+        detail = ""
+
+    if response.status_code == 404 or "not found" in detail.lower():
+        return (
+            f"Ollama model '{OLLAMA_MODEL}' is not installed. "
+            f"Run 'ollama pull {OLLAMA_MODEL}' and try again."
+        )
+
+    return f"Ollama returned HTTP {response.status_code}: {detail or response.reason}"
+
+
 # ============================================================
 # NORMAL CHAT (non-streaming, kept for other callers)
 # ============================================================
@@ -48,7 +64,8 @@ def chat(system: str, user: str) -> str:
     """
     if not is_ai_enabled():
         raise RuntimeError(
-            "External AI chat is disabled or not configured."
+            "AI chat is disabled or not configured. "
+            "Set AI_ENABLED=true and configure OLLAMA_HOST or OPENAI_API_KEY."
         )
 
     system = str(system or "").strip()
@@ -77,10 +94,10 @@ def _ollama_chat(system: str, user: str) -> str:
         ],
         "options": {
             "temperature": 0.1,
-            "num_predict": 120,
+            "num_predict": 256,
             "top_k": 20,
             "top_p": 0.85,
-            "num_ctx": 1536,
+            "num_ctx": 2048,
         },
     }
 
@@ -91,17 +108,26 @@ def _ollama_chat(system: str, user: str) -> str:
             headers=_ollama_headers(),
             timeout=(3, 45),
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise RuntimeError(_ollama_error_message(response))
         data = response.json() or {}
         message = data.get("message") or {}
         return str(message.get("content", "")).strip()
+    except RuntimeError:
+        raise
     except requests.Timeout:
         raise RuntimeError(
-            "Ollama response timed out. "
-            "Please make sure the Ollama service is reachable."
+            f"Ollama timed out while waiting for model '{OLLAMA_MODEL}'."
         )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Unable to connect to Ollama: {exc}")
+    except requests.ConnectionError:
+        raise RuntimeError(
+            f"Cannot connect to Ollama at {OLLAMA_HOST}. "
+            f"Make sure Ollama is running and '{OLLAMA_MODEL}' is pulled."
+        )
+    except requests.RequestException:
+        raise RuntimeError(
+            f"Request to Ollama at {OLLAMA_HOST} failed."
+        )
 
 
 def _openai_chat(system: str, user: str) -> str:
@@ -111,7 +137,7 @@ def _openai_chat(system: str, user: str) -> str:
     payload = {
         "model": OPENAI_MODEL,
         "temperature": 0.1,
-        "max_tokens": 220,
+        "max_tokens": 256,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -125,17 +151,20 @@ def _openai_chat(system: str, user: str) -> str:
             headers=_openai_headers(),
             timeout=(5, 45),
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise RuntimeError(f"AI provider returned HTTP {response.status_code}.")
         data = response.json() or {}
         choices = data.get("choices") or []
         if not choices:
             return ""
         msg = choices[0].get("message") or {}
         return str(msg.get("content", "")).strip()
+    except RuntimeError:
+        raise
     except requests.Timeout:
         raise RuntimeError("External AI provider timed out.")
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Unable to connect to external AI provider: {exc}")
+    except requests.RequestException:
+        raise RuntimeError("Unable to connect to external AI provider.")
 
 
 # ============================================================
@@ -149,7 +178,8 @@ def chat_stream(system: str, user: str):
     """
     if not is_ai_enabled():
         raise RuntimeError(
-            "External AI chat is disabled or not configured."
+            "AI chat is disabled or not configured. "
+            "Set AI_ENABLED=true and configure OLLAMA_HOST or OPENAI_API_KEY."
         )
 
     system = str(system or "").strip()
@@ -178,10 +208,10 @@ def _ollama_chat_stream(system: str, user: str):
         ],
         "options": {
             "temperature": 0.1,
-            "num_predict": 120,
+            "num_predict": 256,
             "top_k": 20,
             "top_p": 0.85,
-            "num_ctx": 1536,
+            "num_ctx": 2048,
         },
     }
 
@@ -193,7 +223,8 @@ def _ollama_chat_stream(system: str, user: str):
             stream=True,
             timeout=(3, 45),
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise RuntimeError(_ollama_error_message(response))
 
         for line in response.iter_lines():
             if not line:
@@ -203,19 +234,30 @@ def _ollama_chat_stream(system: str, user: str):
             except (ValueError, TypeError):
                 continue
 
+            if data.get("error"):
+                raise RuntimeError(f"Ollama error: {data['error']}")
+
             message = data.get("message") or {}
             content = message.get("content", "")
             if content:
                 yield content
             if data.get("done"):
                 break
+    except RuntimeError:
+        raise
     except requests.Timeout:
         raise RuntimeError(
-            "Ollama response timed out. "
-            "Please make sure the Ollama service is reachable."
+            f"Ollama timed out while waiting for model '{OLLAMA_MODEL}'."
         )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Unable to connect to Ollama: {exc}")
+    except requests.ConnectionError:
+        raise RuntimeError(
+            f"Cannot connect to Ollama at {OLLAMA_HOST}. "
+            f"Make sure Ollama is running and '{OLLAMA_MODEL}' is pulled."
+        )
+    except requests.RequestException:
+        raise RuntimeError(
+            f"Request to Ollama at {OLLAMA_HOST} failed."
+        )
 
 
 def _openai_chat_stream(system: str, user: str):
@@ -225,7 +267,7 @@ def _openai_chat_stream(system: str, user: str):
     payload = {
         "model": OPENAI_MODEL,
         "temperature": 0.1,
-        "max_tokens": 220,
+        "max_tokens": 256,
         "stream": True,
         "messages": [
             {"role": "system", "content": system},
@@ -241,7 +283,8 @@ def _openai_chat_stream(system: str, user: str):
             stream=True,
             timeout=(5, 45),
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise RuntimeError(f"AI provider returned HTTP {response.status_code}.")
 
         for raw_line in response.iter_lines(decode_unicode=True):
             if not raw_line:
@@ -263,10 +306,12 @@ def _openai_chat_stream(system: str, user: str):
             content = delta.get("content", "")
             if content:
                 yield content
+    except RuntimeError:
+        raise
     except requests.Timeout:
         raise RuntimeError("External AI provider timed out.")
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Unable to connect to external AI provider: {exc}")
+    except requests.RequestException:
+        raise RuntimeError("Unable to connect to external AI provider.")
 
 
 # ============================================================

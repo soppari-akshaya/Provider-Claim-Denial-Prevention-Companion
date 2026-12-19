@@ -26,6 +26,12 @@ services:
       - key: DB_USE_PURE
         value: "true"
       - key: AI_ENABLED
-        value: "false"
+        value: "true"
+      - key: OLLAMA_HOST
+        sync: false
+      - key: OLLAMA_MODEL
+        value: llama3.2
+      - key: OLLAMA_EMBED_MODEL
+        value: nomic-embed-text
       - key: RAG_COLLECTION
         value: insurance_policy

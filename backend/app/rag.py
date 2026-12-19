@@ -71,16 +71,35 @@ def embed(text: str):
         if OLLAMA_API_KEY
         else {}
     )
-    response = _session.post(
-        f"{OLLAMA_HOST}/api/embeddings",
-        json={
-            "model": OLLAMA_EMBED_MODEL,
-            "prompt": text,
-        },
-        headers=headers,
-        timeout=(2, 10),
-    )
-    response.raise_for_status()
+    try:
+        response = _session.post(
+            f"{OLLAMA_HOST}/api/embeddings",
+            json={
+                "model": OLLAMA_EMBED_MODEL,
+                "prompt": text,
+            },
+            headers=headers,
+            timeout=(2, 10),
+        )
+        if not response.ok:
+            detail = ""
+            try:
+                detail = str((response.json() or {}).get("error") or "").strip()
+            except Exception:
+                detail = ""
+            if response.status_code == 404 or "not found" in detail.lower():
+                raise RuntimeError(
+                    f"Ollama embedding model '{OLLAMA_EMBED_MODEL}' is not installed. "
+                    f"Run 'ollama pull {OLLAMA_EMBED_MODEL}'."
+                )
+            raise RuntimeError(f"Ollama embeddings returned HTTP {response.status_code}.")
+    except RuntimeError:
+        raise
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Unable to reach Ollama embeddings at {OLLAMA_HOST}: {type(exc).__name__}"
+        ) from exc
+
     data = response.json()
     embedding = data.get("embedding")
     if not embedding:
@@ -149,7 +168,8 @@ def retrieve(query: str, k: int = 3):
             n_results=k,
             include=["documents", "metadatas", "distances"],
         )
-    except Exception:
+    except Exception as exc:
+        print(f"[Claimy RAG WARNING] Semantic retrieval fallback ({type(exc).__name__}): {exc}", flush=True)
         return _keyword_retrieve(query, k=k)
 
     documents = result.get("documents") or [[]]

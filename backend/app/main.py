@@ -198,9 +198,10 @@ def _build_chat_prompt(user_message: str, claim: dict):
             )
 
         try:
-            sources = retrieve(query, 1)
-            context = "\n\n--- Policy source ---\n".join(
-                x["text"] for x in sources
+            sources = retrieve(query, 3)
+            context = "\n\n".join(
+                f"--- Policy source ({(x.get('metadata') or {}).get('source', 'policy')}) ---\n{x['text']}"
+                for x in sources
             )
         except Exception as e:
             print(f"[Claimy RAG ERROR] {type(e).__name__}: {e}", flush=True)
@@ -208,12 +209,25 @@ def _build_chat_prompt(user_message: str, claim: dict):
 
     if is_policy_question:
         system_prompt = """You are Claimy, the AI assistant for ClaimGuard.
-Answer the user's insurance-claim question using the supplied policy context.
+Answer the user's insurance-claim question in clear, natural language using the supplied policy context.
+Synthesize the policy rules into a helpful answer rather than quoting raw chunks verbatim.
 Do not invent policy rules. If the policy context does not contain the answer,
 say that the available policy documents do not provide enough information.
-If a current claim is supplied, use it to explain the claim specifically.
-Be concise but helpful (1-3 sentences)."""
-        user_prompt = f"Question: {user_message}\n\nPolicy context:\n{context or '[No policy context was retrieved.]'}"
+If a current claim is supplied, explain specifically why that claim may be at risk or what needs attention.
+Be concise and helpful (2-4 sentences)."""
+        claim_summary = ""
+        if claim:
+            claim_summary = (
+                f"\nCurrent claim details: "
+                f"diagnosis={claim.get('diagnosis_code', claim.get('diagnosis'))}, "
+                f"procedure={claim.get('procedure_code', claim.get('procedureCode'))}, "
+                f"prior_authorization={claim.get('prior_authorization', claim.get('authorization'))}, "
+                f"documentation_complete={claim.get('documentation_complete', claim.get('documentation'))}, "
+                f"insurance_eligibility={claim.get('insurance_eligibility', claim.get('eligibility'))}, "
+                f"provider_network={claim.get('provider_network_status')}, "
+                f"duplicate_claim={claim.get('duplicate_claim')}."
+            )
+        user_prompt = f"Question: {user_message}{claim_summary}\n\nPolicy context:\n{context or '[No policy context was retrieved.]'}"
     else:
         system_prompt = """You are Claimy, the friendly AI assistant for ClaimGuard.
 You can have normal conversations and answer general questions.
@@ -223,26 +237,6 @@ Keep simple conversational replies concise."""
         user_prompt = user_message
 
     return system_prompt, user_prompt, sources, is_policy_question
-
-
-def _chat_fallback_answer(user_message: str, sources: list, claim: dict) -> str:
-    """Provide a deterministic response when external AI chat is disabled."""
-    if sources:
-        snippet = " ".join(str(sources[0].get("text", "")).split())[:320]
-        source_name = (sources[0].get("metadata") or {}).get("source") or "policy guidelines"
-        return (
-            f"External AI chat is currently disabled, but here is the closest policy reference "
-            f"({source_name}): {snippet}"
-        )
-    if claim:
-        return (
-            "External AI chat is currently disabled. Review the ML risk score, readiness flags, "
-            "and policy rules panel for claim recommendations."
-        )
-    return (
-        "External AI chat is currently disabled in this deployment. "
-        "Claim denial risk prediction, readiness checks, and policy rule lookup remain active."
-    )
 
 
 # ============================================================
@@ -672,22 +666,28 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
     )
 
     if not is_ai_enabled():
-        answer = _chat_fallback_answer(user_message, sources, claim)
-    else:
-        try:
-            answer = chat(system_prompt, user_prompt)
-        except Exception as e:
-            print(f"[Claimy LLM ERROR] {type(e).__name__}: {e}", flush=True)
-            raise HTTPException(
-                status_code=503,
-                detail=f"AI assistant unavailable: {str(e)}"
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "AI assistant is disabled or not configured. "
+                "Set AI_ENABLED=true and configure OLLAMA_HOST (with llama3.2) or OPENAI_API_KEY."
             )
+        )
 
-        if not answer:
-            raise HTTPException(
-                status_code=503,
-                detail="LLM returned an empty response."
-            )
+    try:
+        answer = chat(system_prompt, user_prompt)
+    except Exception as e:
+        print(f"[Claimy LLM ERROR] {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(
+            status_code=503,
+            detail=str(e)
+        )
+
+    if not answer:
+        raise HTTPException(
+            status_code=503,
+            detail="LLM returned an empty response."
+        )
 
     background_tasks.add_task(_safe_save_chat, session, "user", user_message)
     background_tasks.add_task(_safe_save_chat, session, "assistant", answer)
@@ -750,9 +750,13 @@ def api_chat_stream(req: ChatRequest):
             })
 
             if not is_ai_enabled():
-                full_answer = _chat_fallback_answer(user_message, sources, claim)
-                yield _sse({"type": "chunk", "text": full_answer})
-                yield _sse({"type": "done"})
+                yield _sse({
+                    "type": "error",
+                    "detail": (
+                        "AI assistant is disabled or not configured. "
+                        "Set AI_ENABLED=true and configure OLLAMA_HOST (with llama3.2) or OPENAI_API_KEY."
+                    )
+                })
             else:
                 for piece in chat_stream(system_prompt, user_prompt):
                     full_answer += piece
