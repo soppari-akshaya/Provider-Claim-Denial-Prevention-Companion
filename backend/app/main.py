@@ -34,6 +34,7 @@ from .rag import (
 from .llm import (
     chat,
     chat_stream,
+    get_active_model,
     is_ai_enabled,
     is_llm_available,
     is_ollama_available,
@@ -261,6 +262,7 @@ def health():
         "rag": False,
         "ai_enabled": is_ai_enabled(),
         "ai_provider": AI_PROVIDER,
+        "ai_model": get_active_model(),
         "llm_available": False,
         "ollama": False,
         "ollama_chat_model": False,

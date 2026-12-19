@@ -129,6 +129,10 @@ MYSQL_DATABASE = DB_NAME
 # AI / LLM / RAG CONFIGURATION
 # ============================================================
 
+XAI_API_KEY = _get_env("XAI_API_KEY", default="").strip()
+XAI_BASE_URL = _get_env("XAI_BASE_URL", default="https://api.x.ai/v1").strip().rstrip("/")
+XAI_MODEL = _get_env("XAI_MODEL", default="grok-4.7").strip()
+
 OPENAI_API_KEY = _get_env("OPENAI_API_KEY", default="").strip()
 OPENAI_BASE_URL = _get_env("OPENAI_BASE_URL", default="https://api.openai.com/v1").strip().rstrip("/")
 OPENAI_MODEL = _get_env("OPENAI_MODEL", default="gpt-4o-mini").strip()
@@ -140,14 +144,19 @@ OLLAMA_MODEL = _get_env("OLLAMA_MODEL", default="llama3.2").strip()
 OLLAMA_EMBED_MODEL = _get_env("OLLAMA_EMBED_MODEL", default="nomic-embed-text").strip()
 OLLAMA_API_KEY = _get_env("OLLAMA_API_KEY", default="").strip()
 
-_default_ai_enabled = bool(OPENAI_API_KEY or _explicit_ollama_host) if IS_PRODUCTION else True
+_default_ai_enabled = bool(XAI_API_KEY or OPENAI_API_KEY or _explicit_ollama_host) if IS_PRODUCTION else True
 AI_ENABLED = _get_bool_env("AI_ENABLED", default=_default_ai_enabled)
 
 _requested_provider = _get_env("AI_PROVIDER", default="").strip().lower()
+if _requested_provider == "grok":
+    _requested_provider = "xai"
+
 if not AI_ENABLED:
     AI_PROVIDER = "disabled"
-elif _requested_provider in {"openai", "ollama", "disabled"}:
+elif _requested_provider in {"xai", "openai", "ollama", "disabled"}:
     AI_PROVIDER = _requested_provider
+elif XAI_API_KEY:
+    AI_PROVIDER = "xai"
 elif OPENAI_API_KEY:
     AI_PROVIDER = "openai"
 elif OLLAMA_HOST:

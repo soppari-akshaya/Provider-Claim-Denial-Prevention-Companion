@@ -11,6 +11,9 @@ from .config import (
     OPENAI_API_KEY,
     OPENAI_BASE_URL,
     OPENAI_MODEL,
+    XAI_API_KEY,
+    XAI_BASE_URL,
+    XAI_MODEL,
 )
 
 
@@ -22,7 +25,17 @@ _session = requests.Session()
 
 
 def is_ai_enabled() -> bool:
-    return bool(AI_ENABLED and AI_PROVIDER in {"ollama", "openai"})
+    return bool(AI_ENABLED and AI_PROVIDER in {"xai", "openai", "ollama"})
+
+
+def get_active_model() -> str:
+    if AI_PROVIDER == "xai":
+        return XAI_MODEL
+    if AI_PROVIDER == "openai":
+        return OPENAI_MODEL
+    if AI_PROVIDER == "ollama":
+        return OLLAMA_MODEL
+    return ""
 
 
 def _ollama_headers() -> dict:
@@ -31,11 +44,56 @@ def _ollama_headers() -> dict:
     return {}
 
 
-def _openai_headers() -> dict:
+def _compat_headers(api_key: str) -> dict:
     return {
-        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+
+
+def _compat_provider_settings() -> tuple[str, str, str, str]:
+    """Return (base_url, api_key, model, label) for OpenAI-compatible providers."""
+    if AI_PROVIDER == "xai":
+        return XAI_BASE_URL, XAI_API_KEY, XAI_MODEL, "xAI Grok"
+    return OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL, "OpenAI"
+
+
+def _compat_error_message(response: requests.Response, provider_label: str, model: str) -> str:
+    detail = ""
+    try:
+        body = response.json() or {}
+        err = body.get("error")
+        if isinstance(err, dict):
+            detail = str(err.get("message") or "").strip()
+        elif err:
+            detail = str(err).strip()
+        elif body.get("message"):
+            detail = str(body.get("message")).strip()
+    except Exception:
+        detail = ""
+
+    low = detail.lower()
+    status = response.status_code
+
+    if status == 401 or "invalid api key" in low or "incorrect api key" in low:
+        return f"{provider_label} authentication failed (HTTP 401). Please check your API key configuration."
+
+    if status == 402 or "credit" in low or "billing" in low or "insufficient" in low:
+        return f"{provider_label} request rejected due to insufficient credits or billing limits (HTTP {status})."
+
+    if status == 403:
+        return f"{provider_label} access denied (HTTP 403). Check API key permissions or model access."
+
+    if status == 404 or "model" in low and ("not found" in low or "does not exist" in low):
+        return f"{provider_label} model '{model}' was not found (HTTP {status}). Check the configured model name."
+
+    if status == 429 or "rate limit" in low or "quota" in low:
+        return f"{provider_label} rate limit reached (HTTP 429). Please wait a moment and try again."
+
+    if status >= 500:
+        return f"{provider_label} service is temporarily unavailable (HTTP {status})."
+
+    return f"{provider_label} returned HTTP {status}: {detail or response.reason}"
 
 
 def _ollama_error_message(response: requests.Response) -> str:
@@ -60,12 +118,12 @@ def _ollama_error_message(response: requests.Response) -> str:
 
 def chat(system: str, user: str) -> str:
     """
-    Non-streaming LLM chat supporting Ollama or an OpenAI-compatible API.
+    Non-streaming LLM chat supporting xAI Grok, OpenAI-compatible APIs, or Ollama.
     """
     if not is_ai_enabled():
         raise RuntimeError(
             "AI chat is disabled or not configured. "
-            "Set AI_ENABLED=true and configure OLLAMA_HOST or OPENAI_API_KEY."
+            "Set AI_ENABLED=true and configure XAI_API_KEY, OPENAI_API_KEY, or OLLAMA_HOST."
         )
 
     system = str(system or "").strip()
@@ -74,8 +132,9 @@ def chat(system: str, user: str) -> str:
     if not user:
         return ""
 
-    if AI_PROVIDER == "openai":
-        return _openai_chat(system, user)
+    if AI_PROVIDER in {"xai", "openai"}:
+        base_url, api_key, model, label = _compat_provider_settings()
+        return _compat_chat(base_url, api_key, model, label, system, user)
 
     return _ollama_chat(system, user)
 
@@ -130,14 +189,21 @@ def _ollama_chat(system: str, user: str) -> str:
         )
 
 
-def _openai_chat(system: str, user: str) -> str:
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY is not configured.")
+def _compat_chat(
+    base_url: str,
+    api_key: str,
+    model: str,
+    provider_label: str,
+    system: str,
+    user: str,
+) -> str:
+    if not api_key:
+        raise RuntimeError(f"{provider_label} API key is not configured.")
 
     payload = {
-        "model": OPENAI_MODEL,
+        "model": model,
         "temperature": 0.1,
-        "max_tokens": 256,
+        "max_tokens": 300,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -146,13 +212,13 @@ def _openai_chat(system: str, user: str) -> str:
 
     try:
         response = _session.post(
-            f"{OPENAI_BASE_URL}/chat/completions",
+            f"{base_url}/chat/completions",
             json=payload,
-            headers=_openai_headers(),
+            headers=_compat_headers(api_key),
             timeout=(5, 45),
         )
         if not response.ok:
-            raise RuntimeError(f"AI provider returned HTTP {response.status_code}.")
+            raise RuntimeError(_compat_error_message(response, provider_label, model))
         data = response.json() or {}
         choices = data.get("choices") or []
         if not choices:
@@ -162,9 +228,9 @@ def _openai_chat(system: str, user: str) -> str:
     except RuntimeError:
         raise
     except requests.Timeout:
-        raise RuntimeError("External AI provider timed out.")
+        raise RuntimeError(f"{provider_label} timed out while generating a response.")
     except requests.RequestException:
-        raise RuntimeError("Unable to connect to external AI provider.")
+        raise RuntimeError(f"Unable to connect to {provider_label}.")
 
 
 # ============================================================
@@ -173,13 +239,13 @@ def _openai_chat(system: str, user: str) -> str:
 
 def chat_stream(system: str, user: str):
     """
-    Streaming LLM chat supporting Ollama or an OpenAI-compatible API.
+    Streaming LLM chat supporting xAI Grok, OpenAI-compatible APIs, or Ollama.
     Yields text chunks progressively.
     """
     if not is_ai_enabled():
         raise RuntimeError(
             "AI chat is disabled or not configured. "
-            "Set AI_ENABLED=true and configure OLLAMA_HOST or OPENAI_API_KEY."
+            "Set AI_ENABLED=true and configure XAI_API_KEY, OPENAI_API_KEY, or OLLAMA_HOST."
         )
 
     system = str(system or "").strip()
@@ -188,8 +254,9 @@ def chat_stream(system: str, user: str):
     if not user:
         return
 
-    if AI_PROVIDER == "openai":
-        yield from _openai_chat_stream(system, user)
+    if AI_PROVIDER in {"xai", "openai"}:
+        base_url, api_key, model, label = _compat_provider_settings()
+        yield from _compat_chat_stream(base_url, api_key, model, label, system, user)
     else:
         yield from _ollama_chat_stream(system, user)
 
@@ -260,14 +327,21 @@ def _ollama_chat_stream(system: str, user: str):
         )
 
 
-def _openai_chat_stream(system: str, user: str):
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY is not configured.")
+def _compat_chat_stream(
+    base_url: str,
+    api_key: str,
+    model: str,
+    provider_label: str,
+    system: str,
+    user: str,
+):
+    if not api_key:
+        raise RuntimeError(f"{provider_label} API key is not configured.")
 
     payload = {
-        "model": OPENAI_MODEL,
+        "model": model,
         "temperature": 0.1,
-        "max_tokens": 256,
+        "max_tokens": 300,
         "stream": True,
         "messages": [
             {"role": "system", "content": system},
@@ -277,14 +351,14 @@ def _openai_chat_stream(system: str, user: str):
 
     try:
         response = _session.post(
-            f"{OPENAI_BASE_URL}/chat/completions",
+            f"{base_url}/chat/completions",
             json=payload,
-            headers=_openai_headers(),
+            headers=_compat_headers(api_key),
             stream=True,
             timeout=(5, 45),
         )
         if not response.ok:
-            raise RuntimeError(f"AI provider returned HTTP {response.status_code}.")
+            raise RuntimeError(_compat_error_message(response, provider_label, model))
 
         for raw_line in response.iter_lines(decode_unicode=True):
             if not raw_line:
@@ -299,6 +373,10 @@ def _openai_chat_stream(system: str, user: str):
                 data = json.loads(data_str)
             except (ValueError, TypeError):
                 continue
+            if data.get("error"):
+                err = data["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"{provider_label} error: {msg}")
             choices = data.get("choices") or []
             if not choices:
                 continue
@@ -309,9 +387,9 @@ def _openai_chat_stream(system: str, user: str):
     except RuntimeError:
         raise
     except requests.Timeout:
-        raise RuntimeError("External AI provider timed out.")
+        raise RuntimeError(f"{provider_label} timed out while streaming a response.")
     except requests.RequestException:
-        raise RuntimeError("Unable to connect to external AI provider.")
+        raise RuntimeError(f"Unable to connect to {provider_label}.")
 
 
 # ============================================================
@@ -328,7 +406,7 @@ def warm_up():
         return
 
     if AI_PROVIDER != "ollama":
-        print(f"[ClaimGuard AI] Configured provider: {AI_PROVIDER} ({OPENAI_MODEL}).", flush=True)
+        print(f"[ClaimGuard AI] Configured provider: {AI_PROVIDER} ({get_active_model()}).", flush=True)
         return
 
     try:
@@ -389,6 +467,8 @@ def is_llm_available() -> bool:
     """Check whether the configured AI provider is ready."""
     if not is_ai_enabled():
         return False
+    if AI_PROVIDER == "xai":
+        return bool(XAI_API_KEY)
     if AI_PROVIDER == "openai":
         return bool(OPENAI_API_KEY)
     if AI_PROVIDER == "ollama":

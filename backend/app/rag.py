@@ -1,4 +1,5 @@
 from functools import lru_cache
+import math
 import re
 import requests
 
@@ -107,28 +108,50 @@ def embed(text: str):
     return embedding
 
 
-def _keyword_retrieve(query: str, k: int = 1):
+def _keyword_retrieve(query: str, k: int = 3):
     """
-    Local keyword fallback over ChromaDB policy chunks when vector
-    embeddings are disabled or unavailable (e.g. Render without Ollama).
+    Score ChromaDB policy chunks using TF-IDF + phrase weighting when
+    Ollama vector embeddings are not active (e.g., xAI Grok or OpenAI mode).
     """
-    tokens = {
+    stop = {"the", "and", "for", "with", "this", "that", "what", "when", "why", "how", "should", "before", "claim"}
+    tokens = [
         tok
         for tok in re.findall(r"[a-z0-9]{3,}", str(query).lower())
-        if tok not in {"the", "and", "for", "with", "this", "that", "what", "claim"}
-    }
+        if tok not in stop
+    ]
     docs = list_policy_documents(limit=100)
     if not docs:
         return []
 
+    n_docs = len(docs)
+    haystacks = [
+        f"{doc.get('rule_name', '')} {doc.get('category', '')} {doc.get('text', '')}".lower()
+        for doc in docs
+    ]
+    df = {
+        tok: sum(1 for h in haystacks if tok in h)
+        for tok in set(tokens)
+    }
+
+    phrases = ("prior authorization", "medical necessity", "documentation", "eligibility", "out-of-network", "duplicate", "submission", "denial risk")
+    q_low = str(query).lower()
+
     scored = []
-    for doc in docs:
-        haystack = f"{doc.get('rule_name', '')} {doc.get('category', '')} {doc.get('text', '')}".lower()
-        score = sum(1 for tok in tokens if tok in haystack)
+    for idx, doc in enumerate(docs):
+        h = haystacks[idx]
+        score = 0.0
+        for tok in tokens:
+            tf = len(re.findall(rf"\b{re.escape(tok)}", h))
+            if tf:
+                idf = math.log((n_docs + 1) / (df[tok] + 1)) + 1.0
+                score += (1.0 + math.log(tf)) * idf
+        for ph in phrases:
+            if ph in q_low and ph in h:
+                score += 2.5
         scored.append((score, doc))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    top = [doc for score, doc in scored[:k] if score > 0] or [scored[0][1]]
+    top = [doc for score, doc in scored[:k] if score > 0] or [d for _, d in scored[:k]]
 
     return [
         {
@@ -136,7 +159,7 @@ def _keyword_retrieve(query: str, k: int = 1):
             "metadata": {
                 "source": doc.get("source"),
                 "page": doc.get("page"),
-                "retrieval": "keyword-fallback",
+                "retrieval": "chroma-tfidf",
             },
             "distance": None,
         }
@@ -160,16 +183,19 @@ def retrieve(query: str, k: int = 3):
 
     k = max(1, min(int(k), 3))
 
-    try:
-        collection = _get_collection()
-        embedding = embed(query)
-        result = collection.query(
-            query_embeddings=[embedding],
-            n_results=k,
-            include=["documents", "metadatas", "distances"],
-        )
-    except Exception as exc:
-        print(f"[Claimy RAG WARNING] Semantic retrieval fallback ({type(exc).__name__}): {exc}", flush=True)
+    if AI_PROVIDER == "ollama" and OLLAMA_HOST:
+        try:
+            collection = _get_collection()
+            embedding = embed(query)
+            result = collection.query(
+                query_embeddings=[embedding],
+                n_results=k,
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception as exc:
+            print(f"[Claimy RAG WARNING] Semantic retrieval fallback ({type(exc).__name__}): {exc}", flush=True)
+            return _keyword_retrieve(query, k=k)
+    else:
         return _keyword_retrieve(query, k=k)
 
     documents = result.get("documents") or [[]]

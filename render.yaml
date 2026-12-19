@@ -29,11 +29,13 @@ services:
         value: "true"
       - key: AI_ENABLED
         value: "true"
-      - key: OLLAMA_HOST
+      - key: AI_PROVIDER
+        value: xai
+      - key: XAI_API_KEY
         sync: false
-      - key: OLLAMA_MODEL
-        value: llama3.2
-      - key: OLLAMA_EMBED_MODEL
-        value: nomic-embed-text
+      - key: XAI_BASE_URL
+        value: https://api.x.ai/v1
+      - key: XAI_MODEL
+        value: grok-4.7
       - key: RAG_COLLECTION
         value: insurance_policy
