@@ -1556,26 +1556,42 @@ function clearAnalysisState() {
         };
       }
 
-      function openView(id) {
+      function openView(id, options = {}) {
+        const { pushHistory = true } = options;
         if (id === "queue") id = "history";
+        const currentViewId = document.querySelector('.view.active')?.id;
+        const target = document.getElementById(id) || document.getElementById('dashboard');
+        const resolvedId = target ? target.id : 'dashboard';
+        const riskResultEl = document.getElementById("riskResult");
+        const showingCompletedResult = Boolean(riskResultEl && !riskResultEl.classList.contains("hidden"));
+
         document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-        const target=document.getElementById(id) || document.getElementById('dashboard'); if(target) target.classList.add('active');
-        document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === id));
+        if(target) target.classList.add('active');
+        document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === resolvedId));
         document.getElementById('sidebar').classList.remove('open');
 
-        // Restore the last completed analysis when returning to this page.
-        // Navigation itself never calls the risk-analysis API.
-        if (id === "analyze") {
-          restoreSavedAnalysis();
+        // Always show a completely fresh Analyze Claim form when entering from another page,
+        // via browser back/forward, or when clicking Analyze Claim after viewing a result—
+        // never wiping inputs while the user is actively filling out the form.
+        if (resolvedId === "analyze" && (currentViewId !== "analyze" || (showingCompletedResult && pushHistory))) {
+          resetAnalysis({ scrollToTop: false });
         }
 
-        if(id === "analytics") setTimeout(initAnalyticsCharts, 80);
-        if(id === "rules") loadPolicyRules();
-        if(id === "financial") updateFinancialImpact();
-        if(id === "reasons") renderReasons();
-        if(id === "history") renderHistory();
+        if (pushHistory && window.history && typeof window.history.pushState === "function" && window.location.hash !== `#${resolvedId}`) {
+          window.history.pushState({ view: resolvedId }, "", `#${resolvedId}`);
+        }
+
+        if(resolvedId === "analytics") setTimeout(initAnalyticsCharts, 80);
+        if(resolvedId === "rules") loadPolicyRules();
+        if(resolvedId === "financial") updateFinancialImpact();
+        if(resolvedId === "reasons") renderReasons();
+        if(resolvedId === "history") renderHistory();
         window.scrollTo({top:0, behavior:"smooth"});
       }
+      window.addEventListener("popstate", (event) => {
+        const nextView = (event.state && event.state.view) || window.location.hash.replace(/^#/, "") || "dashboard";
+        openView(nextView, { pushHistory: false });
+      });
       document.querySelectorAll(".nav-item[data-view]").forEach(b => b.addEventListener("click",()=>openView(b.dataset.view)));
       document.getElementById('mobileToggle').addEventListener('click',()=>document.getElementById('sidebar').classList.toggle('open'));
 
@@ -2182,9 +2198,9 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
         return true;
       }
 
-      // Start a genuinely new analysis. This clears the saved result only when
-      // the user explicitly chooses "Analyze another claim".
-      function resetAnalysis(){
+      // Start a genuinely new analysis and clear any previous result/form state.
+      function resetAnalysis(options = {}){
+        const { scrollToTop = true } = options;
         clearAnalysisState();
         latestAnalysis = null;
         window.currentClaim = null;
@@ -2195,8 +2211,31 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
 
         resetClaimFormFields();
 
-        document.getElementById("riskResult").classList.add("hidden");
-        document.getElementById("claimWorkspace").classList.remove("hidden");
+        const riskResultEl = document.getElementById("riskResult");
+        const claimWorkspaceEl = document.getElementById("claimWorkspace");
+        if (riskResultEl) riskResultEl.classList.add("hidden");
+        if (claimWorkspaceEl) claimWorkspaceEl.classList.remove("hidden");
+
+        const riskPctEl = document.getElementById("riskBannerPct");
+        if (riskPctEl) riskPctEl.textContent = "0%";
+        const riskReasonEl = document.getElementById("riskBannerReason");
+        if (riskReasonEl) riskReasonEl.textContent = "Review the risk factors and recommended actions below.";
+        const readinessScoreEl = document.getElementById("readinessScore");
+        if (readinessScoreEl) readinessScoreEl.textContent = "0%";
+        const readinessBarEl = document.getElementById("readinessBar");
+        if (readinessBarEl) readinessBarEl.style.width = "0%";
+        const readinessIssuesEl = document.getElementById("readinessIssues");
+        if (readinessIssuesEl) readinessIssuesEl.textContent = "0 preventable issue(s) detected";
+        const aiExplanationEl = document.getElementById("aiExplanation");
+        if (aiExplanationEl) aiExplanationEl.textContent = "Claim explanation will appear with the analysis result.";
+        const checklistEl = document.getElementById("actionChecklist");
+        if (checklistEl) checklistEl.innerHTML = "";
+        const techEl = document.getElementById("techDetails");
+        if (techEl) techEl.innerHTML = "";
+        const simOptsEl = document.getElementById("simulatorOptions");
+        if (simOptsEl) simOptsEl.innerHTML = "";
+        const readyStateEl = document.getElementById("readyState");
+        if (readyStateEl) readyStateEl.classList.add("hidden");
 
         document.querySelectorAll(".sim-toggle").forEach(toggle => {
           toggle.checked = false;
@@ -2207,7 +2246,9 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
         const projectedBar = document.getElementById("projectedRiskBar");
         if (projectedBar) projectedBar.style.width = "0%";
 
-        window.scrollTo({top:0, behavior:"smooth"});
+        if (scrollToTop) {
+          window.scrollTo({top:0, behavior:"smooth"});
+        }
       }
 
 
@@ -2381,9 +2422,15 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
         updateFinancialImpact();
         loadPolicyRules();
 
-        // Restore the last completed analysis without making another API call.
-        restoreSavedAnalysis();
-        ensureClaimId();
+        // Always start Analyze Claim with a fresh form and cleared previous results.
+        resetAnalysis({ scrollToTop: false });
+
+        const initialView = window.location.hash.replace(/^#/, "");
+        if (initialView && initialView !== "dashboard" && document.getElementById(initialView)) {
+          openView(initialView, { pushHistory: false });
+        } else if (window.history && typeof window.history.replaceState === "function") {
+          window.history.replaceState({ view: "dashboard" }, "", "#dashboard");
+        }
         lucide.createIcons();
       });
     </script>
