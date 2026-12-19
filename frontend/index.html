@@ -157,7 +157,11 @@
       .analysis-overlay {display:none;position:fixed;inset:0;background:rgba(10,53,99,.55);z-index:70;align-items:center;justify-content:center;padding:18px;}.analysis-overlay.open{display:flex;}.analysis-card{width:min(510px,100%);padding:30px;animation:floatIn .35s ease both;}.analysis-stage{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid #edf1f5;color:#526479;font-size:13px;opacity:.38;transition:.25s;}.analysis-stage.live{opacity:1;color:var(--blue);font-weight:700;}.analysis-stage.done{opacity:1;color:var(--green);font-weight:700;}.analysis-check{width:20px;height:20px;border:2px solid #a9b8c7;border-radius:50%;display:grid;place-items:center;flex:none;font-size:12px;font-weight:900;line-height:1;color:#8a9bab;}.analysis-stage.live .analysis-check{border-color:var(--blue);color:var(--blue);}.analysis-stage.done .analysis-check{background:var(--green);border-color:var(--green);color:#fff;}
 
       /* Drawer */
-      .drawer{position:fixed;right:0;top:0;bottom:0;width:min(490px,100%);background:#fff;z-index:60;box-shadow:-15px 0 45px rgba(10,53,99,.18);transform:translateX(105%);transition:.28s ease;overflow:auto;padding:24px;}.drawer.open{transform:translateX(0);}.drawer-backdrop{display:none;position:fixed;inset:0;background:rgba(10,53,99,.4);z-index:55;}.drawer-backdrop.open{display:block;}
+      html.drawer-open,body.drawer-open{overflow:hidden;overscroll-behavior:none;}
+      .drawer{position:fixed;right:0;top:0;width:min(490px,100vw);height:100vh;height:100dvh;max-height:100vh;max-height:100dvh;background:#fff;z-index:10020;box-shadow:-15px 0 45px rgba(10,53,99,.18);transform:translateX(105%);transition:.28s ease;display:flex;flex-direction:column;overflow:hidden;padding:0;}.drawer.open{transform:translateX(0);}.drawer-backdrop{display:none;position:fixed;inset:0;background:rgba(10,53,99,.4);z-index:10010;}.drawer-backdrop.open{display:block;}
+      .drawer-header{flex:0 0 auto;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:20px 24px 16px;border-bottom:1px solid #e2eaf1;background:#fff;}
+      .drawer-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;scrollbar-gutter:stable;padding:20px 24px;}
+      .drawer-footer{flex:0 0 auto;padding:16px 24px;border-top:1px solid #e2eaf1;background:#fff;}
 
       .toast{position:fixed;bottom:22px;right:22px;background:var(--navy);color:white;padding:13px 17px;border-radius:11px;box-shadow:0 10px 30px rgba(10,53,99,.28);font-size:12px;font-weight:700;z-index:90;transform:translateY(110px);transition:.25s;}.toast.show{transform:translateY(0);}
       .mobile-menu { display:none; }
@@ -174,7 +178,7 @@
       @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
       @keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}@keyframes shimmer{to{background-position:-200% 0}}@keyframes pulse{50%{opacity:.45}}@keyframes floatIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}@keyframes growBar{from{transform:scaleX(0)}}@keyframes sparklePulse{50%{transform:scale(1.12);filter:drop-shadow(0 0 7px #65d6ff)}}
       @media(max-width:1100px){.grid-kpi{grid-template-columns:repeat(2,1fr)}.dashboard-grid{grid-template-columns:1fr}.claim-info-grid{grid-template-columns:1fr}.details-grid{grid-template-columns:repeat(2,1fr)}}
-      @media(max-width:760px){.sidebar{transform:translateX(-105%);width:270px}.sidebar.open{transform:none}.main-wrap{margin-left:0}.topbar{height:64px;padding:0 17px}.page{padding:20px 16px 35px}.mobile-menu{display:inline-flex}.hide-mobile{display:none}.hero-inner{padding:23px;align-items:flex-start;flex-direction:column}.grid-kpi{grid-template-columns:1fr;gap:10px}.claim-info-grid{grid-template-columns:1fr}.details-grid{grid-template-columns:1fr}.page-title{font-size:29px}.topbar-status{display:none}.step{min-width:135px}.drawer{width:100%}.risk-banner{flex-direction:column;text-align:center}.risk-banner-ring{margin:0 auto}}
+      @media(max-width:760px){.sidebar{transform:translateX(-105%);width:270px}.sidebar.open{transform:none}.main-wrap{margin-left:0}.topbar{height:64px;padding:0 17px}.page{padding:20px 16px 35px}.mobile-menu{display:inline-flex}.hide-mobile{display:none}.hero-inner{padding:23px;align-items:flex-start;flex-direction:column}.grid-kpi{grid-template-columns:1fr;gap:10px}.claim-info-grid{grid-template-columns:1fr}.details-grid{grid-template-columns:1fr}.page-title{font-size:29px}.topbar-status{display:none}.step{min-width:135px}.drawer{width:100%;max-width:100vw}.drawer-header,.drawer-body,.drawer-footer{padding-left:16px;padding-right:16px}.risk-banner{flex-direction:column;text-align:center}.risk-banner-ring{margin:0 auto}}
 
       /* ===== Final ClaimGuard UI ===== */
       .legacy-topbar{display:none!important}
@@ -486,7 +490,7 @@
   .fix-panel-footer{ padding:var(--sp-3) var(--sp-5)!important; }
 
   /* Claim detail drawer */
-  .drawer{ padding:var(--sp-5)!important; }
+  .drawer{ padding:0!important; }
 
   /* Analysis overlay card */
   .analysis-card{ padding:var(--sp-5)!important; }
@@ -1352,8 +1356,8 @@
     </div>
 
     <div id="drawerBackdrop" class="drawer-backdrop" onclick="closeDrawer()"></div>
-    <aside id="claimDrawer" class="drawer" aria-label="Claim detail" aria-hidden="true">
-      <div class="flex justify-between items-start">
+    <aside id="claimDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="Claim detail" aria-hidden="true">
+      <div class="drawer-header">
         <div>
           <span class="status high">High risk</span>
           <h2 id="drawerClaimId" class="font-['Source_Serif_4'] text-[26px] text-[#0a3563] font-bold mt-2">—</h2>
@@ -1361,27 +1365,31 @@
         </div>
         <button class="btn-quiet !p-2" aria-label="Close claim details" onclick="closeDrawer()"><i data-lucide="x" style="width:17px"></i></button>
       </div>
-      <div class="mt-6 grid grid-cols-2 gap-3 text-[11px]">
-        <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Patient</span><strong id="drawerPatient" class="block mt-1">—</strong></div>
-        <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Member ID</span><strong class="block mt-1">—</strong></div>
-        <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Payer</span><strong class="block mt-1">—</strong></div>
-        <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Amount</span><strong id="drawerAmount" class="block mt-1">—</strong></div>
-      </div>
-      <div class="mt-6">
-        <h3 class="section-heading">Risk assessment</h3>
-        <div class="mt-3 h-2 rounded-full bg-[#edf1f5] overflow-hidden"><div id="drawerRiskBar" class="h-full bg-[#d04555]" style="width:0%"></div></div>
-        <div class="flex justify-between mt-2 text-[11px]"><span class="text-[#5a6b80]">Predicted denial risk</span><strong id="drawerRisk">—</strong></div>
-      </div>
-      <div class="mt-6">
-        <h3 class="section-heading">Timeline</h3>
-        <div class="mt-3 border-l-2 border-[#dde6f0] ml-2 pl-5 space-y-4 text-[12px]">
-          <div><strong>Claim created</strong><p class="text-[#718196] mt-1">Claim workflow initiated</p></div>
-          <div><strong>analysis</strong><p class="text-[#718196] mt-1">Risk signal calculated</p></div>
-          <div><strong>Risk detected</strong><p class="text-[#718196] mt-1">Authorization and documentation review required</p></div>
-          <div><strong>Ready for submission</strong><p class="text-[#718196] mt-1">Available once critical actions are resolved</p></div>
+      <div id="drawerBody" class="drawer-body">
+        <div class="grid grid-cols-2 gap-3 text-[11px]">
+          <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Patient</span><strong id="drawerPatient" class="block mt-1">—</strong></div>
+          <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Member ID</span><strong class="block mt-1">—</strong></div>
+          <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Payer</span><strong class="block mt-1">—</strong></div>
+          <div class="p-3 bg-[#f6f9fc] rounded-xl"><span class="text-[#718196]">Amount</span><strong id="drawerAmount" class="block mt-1">—</strong></div>
+        </div>
+        <div class="mt-6">
+          <h3 class="section-heading">Risk assessment</h3>
+          <div class="mt-3 h-2 rounded-full bg-[#edf1f5] overflow-hidden"><div id="drawerRiskBar" class="h-full bg-[#d04555]" style="width:0%"></div></div>
+          <div class="flex justify-between mt-2 text-[11px]"><span class="text-[#5a6b80]">Predicted denial risk</span><strong id="drawerRisk">—</strong></div>
+        </div>
+        <div class="mt-6">
+          <h3 class="section-heading">Timeline</h3>
+          <div class="mt-3 border-l-2 border-[#dde6f0] ml-2 pl-5 space-y-4 text-[12px]">
+            <div><strong>Claim created</strong><p class="text-[#718196] mt-1">Claim workflow initiated</p></div>
+            <div><strong>analysis</strong><p class="text-[#718196] mt-1">Risk signal calculated</p></div>
+            <div><strong>Risk detected</strong><p class="text-[#718196] mt-1">Authorization and documentation review required</p></div>
+            <div><strong>Ready for submission</strong><p class="text-[#718196] mt-1">Available once critical actions are resolved</p></div>
+          </div>
         </div>
       </div>
-      <button class="btn-primary !bg-[#1a7fc4] !text-white w-full mt-7" onclick="closeDrawer();openView('analyze')">Analyze this claim</button>
+      <div class="drawer-footer">
+        <button class="btn-primary !bg-[#1a7fc4] !text-white w-full" onclick="closeDrawer();openView('analyze')">Analyze this claim</button>
+      </div>
     </aside>
 
     <div id="analysisOverlay" class="analysis-overlay" role="dialog" aria-modal="true" aria-label="Analyzing claim">
@@ -1599,11 +1607,21 @@ function clearAnalysisState() {
         document.getElementById("drawerAmount").textContent=formatAmount(c.amount);
         document.getElementById("drawerRisk").textContent=c.risk+"%";
         document.getElementById("drawerRiskBar").style.width=c.risk+"%";
+        const body=document.getElementById("drawerBody");
+        if(body) body.scrollTop=0;
+        document.documentElement.classList.add("drawer-open");
+        document.body.classList.add("drawer-open");
         document.getElementById("claimDrawer").classList.add("open");
         document.getElementById("drawerBackdrop").classList.add("open");
         document.getElementById("claimDrawer").setAttribute("aria-hidden","false");
       }
-      function closeDrawer(){document.getElementById("claimDrawer").classList.remove("open");document.getElementById("drawerBackdrop").classList.remove("open");document.getElementById("claimDrawer").setAttribute("aria-hidden","true");}
+      function closeDrawer(){
+        document.getElementById("claimDrawer").classList.remove("open");
+        document.getElementById("drawerBackdrop").classList.remove("open");
+        document.getElementById("claimDrawer").setAttribute("aria-hidden","true");
+        document.documentElement.classList.remove("drawer-open");
+        document.body.classList.remove("drawer-open");
+      }
       function showToast(text){const t=document.getElementById("toast");t.textContent=text;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),3200);}
       function exportClaims(){
         const csv=["Claim ID,Patient,Payer,Procedure,Amount,Risk,Status",...claims.map(c=>`${claimId(c)},"${c.patient}","${c.payer}","${c.procedure}",${c.amount},${c.risk}%,${c.status}`)].join("\n");
@@ -2342,7 +2360,7 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
         }
       }
       function closeFixClaimModal(){const modal=document.getElementById("fixClaimModal");if(!modal)return;modal.classList.remove("open");modal.setAttribute("aria-hidden","true");}
-      document.addEventListener("keydown",e=>{if(e.key==="Escape")closeFixClaimModal();});
+      document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeFixClaimModal();closeDrawer();}});
 
       function logout(){
         localStorage.removeItem("claimguard_user");
