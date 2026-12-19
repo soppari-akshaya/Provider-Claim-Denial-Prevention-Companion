@@ -1445,7 +1445,12 @@
 
     <script>
       const user = JSON.parse(localStorage.getItem("claimguard_user") || 'null');
-      if (!user) { window.location.href = "/"; }
+      const authToken = localStorage.getItem("claimguard_token") || "";
+      if (!user || !authToken) { window.location.replace("/"); }
+      function authHeaders(extra = {}) {
+        const token = localStorage.getItem("claimguard_token") || "";
+        return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+      }
       if (user && user.full_name) {
         document.addEventListener('DOMContentLoaded', () => {
           const userName = document.getElementById('userName');
@@ -1603,7 +1608,7 @@ function clearAnalysisState() {
       }
       function renderClaims() {
         const body=document.getElementById("recentClaimsBody");
-        body.innerHTML=claims.slice(0,6).map(c=>claimRow(c)).join("") || `<tr><td colspan="9" class="text-center text-[#718196] py-9">No claims have been analyzed yet.</td></tr>`;
+        body.innerHTML=claims.slice(0,6).map(c=>claimRow(c)).join("") || `<tr><td colspan="9" class="text-center text-[#718196] py-9">No claims analyzed yet. Analyze your first claim.</td></tr>`;
         if(highlightedClaimId){const row=[...document.querySelectorAll('#recentClaimsBody tr')].find(r=>r.innerHTML.includes(highlightedClaimId));row?.classList.add('claim-highlight');}
         updateDashboardKPIs();
       }
@@ -1611,7 +1616,7 @@ function clearAnalysisState() {
         const q=(document.getElementById("historySearch").value||"").toLowerCase();
         const r=document.getElementById("riskFilter").value;
         const list=claims.filter(c=>(!q||Object.values(c).join(" ").toLowerCase().includes(q))&&(!r||riskLabel(c.risk)===r)).sort((a,b)=>b.risk-a.risk);
-        document.getElementById("historyBody").innerHTML=list.map(c=>claimRow(c)).join("")||`<tr><td colspan="9" class="text-center text-[#718196] py-9">No claims found.</td></tr>`;
+        document.getElementById("historyBody").innerHTML=list.map(c=>claimRow(c)).join("")||`<tr><td colspan="9" class="text-center text-[#718196] py-9">${claims.length ? "No matching claims found." : "No claims analyzed yet. Analyze your first claim."}</td></tr>`;
       }
       document.getElementById("dashboardSearch").addEventListener("input",e=>{const q=e.target.value.toLowerCase();document.getElementById("recentClaimsBody").innerHTML=claims.filter(c=>Object.values(c).join(" ").toLowerCase().includes(q)).map(c=>claimRow(c)).join("")||`<tr><td colspan="9" class="text-center text-[#718196] py-9">No matching claims.</td></tr>`;});
       document.getElementById("historySearch").addEventListener("input",renderHistory);
@@ -1646,7 +1651,8 @@ function clearAnalysisState() {
 
       async function loadClaims(){
         try{
-          const response=await fetch(apiUrl("/api/claims"));
+          const response=await fetch(apiUrl("/api/claims"), { credentials: "include", headers: authHeaders() });
+          if(response.status === 401){ logout(); return; }
           if(!response.ok) throw new Error(`HTTP ${response.status}`);
           const data=await response.json();
           claims=(data.claims||[]).map(normalizeClaim);
@@ -1788,7 +1794,7 @@ function clearAnalysisState() {
         const body=document.getElementById("policyRulesBody"); if(!body)return;
         body.innerHTML='<tr><td colspan="5" class="text-center text-[#718196] py-9">Loading live RAG policy evidence…</td></tr>';
         try{
-          const response=await fetch(apiUrl("/api/policy/rules"));
+          const response=await fetch(apiUrl("/api/policy/rules"), { credentials: "include", headers: authHeaders() });
           if(!response.ok)throw new Error(`HTTP ${response.status}`);
           const data=await response.json();
           const rows=data.rules||[];
@@ -1942,7 +1948,8 @@ function clearAnalysisState() {
         };
         window.currentClaim = payload;
         try {
-          const response = await fetch(apiUrl("/api/claim/analyze"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          const response = await fetch(apiUrl("/api/claim/analyze"), { method: "POST", credentials: "include", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload) });
+          if (response.status === 401) { logout(); return; }
           const text = await response.text();
           let data; try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text || "Empty response from server" }; }
           if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
@@ -2349,9 +2356,11 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
         try {
           const response = await fetch(apiUrl(`/api/claims/${encodeURIComponent(claimId)}`), {
             method: "PUT",
-            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify(correctedPayload)
           });
+          if (response.status === 401) { logout(); return; }
           const text = await response.text();
           let data; try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text || "Empty response from server" }; }
           if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
@@ -2403,17 +2412,35 @@ showToast(`Claim ${data.claim_id || "analyzed"} analyzed and saved successfully`
       function closeFixClaimModal(){const modal=document.getElementById("fixClaimModal");if(!modal)return;modal.classList.remove("open");modal.setAttribute("aria-hidden","true");}
       document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeFixClaimModal();closeDrawer();}});
 
-      function logout(){
+      async function logout(){
+        claims = [];
+        latestAnalysis = null;
+        window.currentClaim = null;
         localStorage.removeItem("claimguard_user");
+        localStorage.removeItem("claimguard_token");
         localStorage.removeItem("claimguard_remember");
         localStorage.removeItem(ACTIVE_ANALYSIS_KEY);
         localStorage.removeItem("claimy_session");
         try { sessionStorage.clear(); } catch (_) {}
+        try {
+          await fetch(apiUrl("/api/auth/logout"), { method: "POST", credentials: "include", keepalive: true });
+        } catch (_) {}
         window.location.replace("/");
       }
 
       document.addEventListener("DOMContentLoaded",async()=>{
         lucide.createIcons();
+        try {
+          const authRes = await fetch(apiUrl("/api/auth/me"), { credentials: "include", headers: authHeaders() });
+          if (authRes.ok) {
+            const authData = await authRes.json();
+            if (!authData.authenticated || !authData.user) {
+              await logout();
+              return;
+            }
+            localStorage.setItem("claimguard_user", JSON.stringify(authData.user));
+          }
+        } catch (_) {}
         initTrendChart();
         await loadClaims();
         updateTrendChart();

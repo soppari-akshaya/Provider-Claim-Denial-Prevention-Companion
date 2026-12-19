@@ -624,17 +624,28 @@ form.addEventListener("submit", async (event) => {
     message.className = "message";
 
     try {
+        const rememberMe = Boolean(document.getElementById("remember").checked);
         const response = await fetch(`${API}/api/auth/login`, {
             method: "POST",
+            credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email: emailValue, password: passwordValue })
+            body: JSON.stringify({ email: emailValue, password: passwordValue, remember: rememberMe })
         });
         const data = await readResponse(response);
         if (!response.ok) throw new Error(data.detail || "Invalid email or password.");
 
+        localStorage.removeItem("claimguard_active_analysis");
+        localStorage.removeItem("claimy_session");
+        try { sessionStorage.clear(); } catch (_) {}
+
         localStorage.setItem("claimguard_user", JSON.stringify(data.user));
-        if (document.getElementById("remember").checked) {
+        if (data.access_token) {
+            localStorage.setItem("claimguard_token", data.access_token);
+        }
+        if (rememberMe) {
             localStorage.setItem("claimguard_remember", "true");
+        } else {
+            localStorage.removeItem("claimguard_remember");
         }
 
         showMessage("Login successful. Opening ClaimGuard...", "success");

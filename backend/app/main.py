@@ -2,17 +2,26 @@ import json
 import uuid
 from datetime import date
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import (
     AI_PROVIDER,
+    AUTH_COOKIE_NAME,
+    AUTH_TOKEN_TTL_SECONDS,
     FRONTEND_DIR,
+    IS_PRODUCTION,
     OLLAMA_EMBED_MODEL,
     OLLAMA_MODEL,
     PORT,
+)
+from .auth import (
+    create_access_token,
+    get_current_user,
+    get_optional_user,
+    require_admin,
 )
 from .risk_model import predict
 from . import db
@@ -71,13 +80,13 @@ def _startup():
 class LoginRequest(BaseModel):
     email: str
     password: str
+    remember: bool = False
 
 
 class RegisterRequest(BaseModel):
     full_name: str
     email: str
     password: str
-    role: str = "provider"
 
 
 # ============================================================
@@ -352,7 +361,7 @@ def register(req: RegisterRequest):
             full_name=full_name,
             email=email,
             password=password,
-            role=req.role
+            role="provider",
         )
 
         return {
@@ -397,7 +406,7 @@ def register(req: RegisterRequest):
 # ============================================================
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
+def login(req: LoginRequest, response: Response):
 
     email = req.email.strip().lower()
     password = req.password
@@ -427,10 +436,23 @@ def login(req: LoginRequest):
                 detail="Invalid email or password."
             )
 
+        token = create_access_token(user, remember=req.remember)
+        max_age = AUTH_TOKEN_TTL_SECONDS if req.remember else min(AUTH_TOKEN_TTL_SECONDS, 86400)
+        response.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            secure=IS_PRODUCTION,
+            max_age=max_age,
+            path="/",
+        )
+
         return {
             "success": True,
             "message": "Login successful.",
-            "user": user
+            "user": user,
+            "access_token": token,
         }
 
     except HTTPException:
@@ -448,15 +470,29 @@ def login(req: LoginRequest):
 
 
 # ============================================================
+# AUTH - LOGOUT
+# ============================================================
+
+@app.post("/api/auth/logout")
+def api_logout(response: Response):
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"success": True, "message": "Logged out successfully."}
+
+
+# ============================================================
 # CURRENT USER
 # ============================================================
 
 @app.get("/api/auth/me")
-def current_user():
-
+def current_user(user: dict | None = Depends(get_optional_user)):
+    if not user:
+        return {
+            "authenticated": False,
+            "user": None,
+        }
     return {
-        "authenticated": False,
-        "message": "Authentication is handled by the frontend session."
+        "authenticated": True,
+        "user": user,
     }
 
 
@@ -465,7 +501,7 @@ def current_user():
 # ============================================================
 
 @app.post("/api/predict")
-def api_predict(req: ClaimRequest):
+def api_predict(req: ClaimRequest, user: dict = Depends(get_current_user)):
 
     payload = _payload(req)
 
@@ -488,7 +524,8 @@ def api_predict(req: ClaimRequest):
         db.save_claim(
             claim_id,
             payload,
-            result
+            result,
+            user_id=user["id"],
         )
 
     except Exception as e:
@@ -503,7 +540,7 @@ def api_predict(req: ClaimRequest):
 # ============================================================
 
 @app.post("/api/claim/analyze")
-def analyze(req: ClaimRequest):
+def analyze(req: ClaimRequest, user: dict = Depends(get_current_user)):
 
     payload = _payload(req)
 
@@ -529,7 +566,8 @@ def analyze(req: ClaimRequest):
         db.save_claim(
             claim_id,
             payload,
-            result
+            result,
+            user_id=user["id"],
         )
 
     except Exception as e:
@@ -569,7 +607,7 @@ def _build_fallback_explanation(result: dict) -> str:
 
 
 @app.post("/api/claim/explain")
-def explain(req: ClaimRequest):
+def explain(req: ClaimRequest, user: dict = Depends(get_current_user)):
 
     payload = _payload(req)
 
@@ -643,15 +681,28 @@ Keep risk percentage as stated.""",
 # CHAT (non-streaming - kept as a fallback)
 # ============================================================
 
-def _safe_save_chat(session_id: str, role: str, message: str):
+def _safe_save_chat(session_id: str, role: str, message: str, user_id: int | None = None, claim_id: str | None = None):
     try:
-        db.save_chat(session_id, role, message)
+        db.save_chat(session_id, role, message, user_id=user_id, claim_id=claim_id)
     except Exception as exc:
         print(f"[Claimy CHAT HISTORY WARNING] {type(exc).__name__}: {exc}", flush=True)
 
 
+def _verified_claim_id_for_chat(claim: dict, user_id: int) -> str | None:
+    raw_cid = str((claim or {}).get("claim_id") or "").strip()
+    if not raw_cid:
+        return None
+    try:
+        row = db.get_claim(raw_cid, user_id=user_id)
+        return raw_cid if row else None
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception:
+        return None
+
+
 @app.post("/api/chat")
-def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
+def api_chat(req: ChatRequest, background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
 
     session = req.session_id or uuid.uuid4().hex
     user_message = (req.message or "").strip()
@@ -660,6 +711,7 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail="Message is required.")
 
     claim = req.claim or {}
+    verified_claim_id = _verified_claim_id_for_chat(claim, user["id"])
 
     system_prompt, user_prompt, sources, is_policy_question = _build_chat_prompt(
         user_message, claim
@@ -689,8 +741,8 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
             detail="LLM returned an empty response."
         )
 
-    background_tasks.add_task(_safe_save_chat, session, "user", user_message)
-    background_tasks.add_task(_safe_save_chat, session, "assistant", answer)
+    background_tasks.add_task(_safe_save_chat, session, "user", user_message, user["id"], verified_claim_id)
+    background_tasks.add_task(_safe_save_chat, session, "assistant", answer, user["id"], verified_claim_id)
 
     return {
         "session_id": session,
@@ -712,7 +764,7 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks):
 # ============================================================
 
 @app.post("/api/chat/stream")
-def api_chat_stream(req: ChatRequest):
+def api_chat_stream(req: ChatRequest, user: dict = Depends(get_current_user)):
 
     session = req.session_id or uuid.uuid4().hex
     user_message = (req.message or "").strip()
@@ -721,8 +773,9 @@ def api_chat_stream(req: ChatRequest):
         raise HTTPException(status_code=400, detail="Message is required.")
 
     claim = req.claim or {}
+    verified_claim_id = _verified_claim_id_for_chat(claim, user["id"])
 
-    # RAG retrieval happens before the stream opens - it's fast (1 chunk)
+    # RAG retrieval happens before the stream opens - it's fast
     # and the frontend needs sources up front anyway.
     system_prompt, user_prompt, sources, is_policy_question = _build_chat_prompt(
         user_message, claim
@@ -776,11 +829,8 @@ def api_chat_stream(req: ChatRequest):
 
         finally:
             if full_answer:
-                try:
-                    db.save_chat(session, "user", user_message)
-                    db.save_chat(session, "assistant", full_answer)
-                except Exception as e:
-                    print(f"[Claimy CHAT HISTORY WARNING] {type(e).__name__}: {e}", flush=True)
+                _safe_save_chat(session, "user", user_message, user["id"], verified_claim_id)
+                _safe_save_chat(session, "assistant", full_answer, user["id"], verified_claim_id)
 
     return StreamingResponse(
         event_generator(),
@@ -790,6 +840,23 @@ def api_chat_stream(req: ChatRequest):
             "X-Accel-Buffering": "no"
         }
     )
+
+
+@app.get("/api/chat/history")
+def chat_history(session_id: str, limit: int = 100, user: dict = Depends(get_current_user)):
+    try:
+        return {
+            "messages": db.list_chat_messages(
+                session_id,
+                user_id=user["id"],
+                limit=max(1, min(int(limit), 200)),
+            )
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL unavailable: {str(e)}"
+        )
 
 
 # ============================================================
@@ -820,7 +887,7 @@ def policy_rules(limit: int = 100):
 # ============================================================
 
 @app.put("/api/claims/{claim_id}")
-def update_claim(claim_id: str, req: ClaimRequest):
+def update_claim(claim_id: str, req: ClaimRequest, user: dict = Depends(get_current_user)):
 
     payload = _payload(req)
 
@@ -839,17 +906,18 @@ def update_claim(claim_id: str, req: ClaimRequest):
 
     try:
 
-        updated = db.update_claim(
+        db.update_claim(
             claim_id,
             payload,
-            result
+            result,
+            user_id=user["id"],
         )
 
-        if not updated:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Claim {claim_id} was not found."
-            )
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
     except HTTPException:
         raise
@@ -870,17 +938,33 @@ def update_claim(claim_id: str, req: ClaimRequest):
 
 
 # ============================================================
-# CLAIM LIST
+# DASHBOARD STATS (User-scoped)
+# ============================================================
+
+@app.get("/api/dashboard/stats")
+def dashboard_stats(user: dict = Depends(get_current_user)):
+    try:
+        return db.get_dashboard_stats(user_id=user["id"])
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL unavailable: {str(e)}"
+        )
+
+
+# ============================================================
+# CLAIM LIST (User-scoped)
 # ============================================================
 
 @app.get("/api/claims")
-def claims(limit: int = 50):
+def claims(limit: int = 50, user: dict = Depends(get_current_user)):
 
     try:
 
         return {
             "claims": db.list_claims(
-                max(1, min(int(limit), 200))
+                user_id=user["id"],
+                limit=max(1, min(int(limit), 200)),
             )
         }
 
@@ -893,15 +977,15 @@ def claims(limit: int = 50):
 
 
 # ============================================================
-# CLAIM DETAIL
+# CLAIM DETAIL (User-scoped)
 # ============================================================
 
 @app.get("/api/claims/{claim_id}")
-def claim_detail(claim_id: str):
+def claim_detail(claim_id: str, user: dict = Depends(get_current_user)):
 
     try:
 
-        row = db.get_claim(claim_id)
+        row = db.get_claim(claim_id, user_id=user["id"])
 
         if not row:
 
@@ -912,6 +996,9 @@ def claim_detail(claim_id: str):
 
         return row
 
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+
     except HTTPException:
         raise
 
@@ -921,6 +1008,57 @@ def claim_detail(claim_id: str):
             status_code=503,
             detail=f"MySQL unavailable: {str(e)}"
         )
+
+
+# ============================================================
+# CLAIM DOCUMENTS & NOTIFICATIONS (User-scoped)
+# ============================================================
+
+@app.get("/api/claims/{claim_id}/documents")
+def claim_documents(claim_id: str, user: dict = Depends(get_current_user)):
+    try:
+        return {
+            "documents": db.list_claim_documents(claim_id, user_id=user["id"])
+        }
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"MySQL unavailable: {str(e)}")
+
+
+@app.get("/api/notifications")
+def notifications(limit: int = 50, user: dict = Depends(get_current_user)):
+    try:
+        return {
+            "notifications": db.list_notifications(
+                user_id=user["id"],
+                limit=max(1, min(int(limit), 200)),
+            )
+        }
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"MySQL unavailable: {str(e)}")
+
+
+# ============================================================
+# ADMIN ROUTES (Authorized Admin Role Only)
+# ============================================================
+
+@app.get("/api/admin/claims")
+def admin_claims(limit: int = 100, admin_user: dict = Depends(require_admin)):
+    try:
+        return {"claims": db.list_all_claims_admin(limit=limit)}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"MySQL unavailable: {str(e)}")
+
+
+@app.get("/api/admin/users")
+def admin_users(limit: int = 100, admin_user: dict = Depends(require_admin)):
+    try:
+        return {"users": db.list_users_admin(limit=limit)}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"MySQL unavailable: {str(e)}")
 
 
 # ============================================================

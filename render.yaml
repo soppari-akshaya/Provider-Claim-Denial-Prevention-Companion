@@ -9,6 +9,8 @@ services:
     envVars:
       - key: APP_ENV
         value: production
+      - key: AUTH_SECRET
+        generateValue: true
       - key: DB_HOST
         sync: false
       - key: DB_PORT

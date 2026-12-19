@@ -1,5 +1,6 @@
 # Environment secrets
 .env
+.auth_secret
 
 # Python virtual environments & caches
 .venv/

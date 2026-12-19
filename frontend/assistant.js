@@ -37,8 +37,17 @@
   // STATE
   // ============================================================
 
+  function getSessionStorageKey() {
+    try {
+      const u = JSON.parse(localStorage.getItem("claimguard_user") || "null");
+      return u && u.id ? `claimy_session_${u.id}` : "claimy_session";
+    } catch (_) {
+      return "claimy_session";
+    }
+  }
+
   let sessionId =
-    localStorage.getItem("claimy_session") || "";
+    localStorage.getItem(getSessionStorageKey()) || "";
 
   let isSending = false;
 
@@ -394,13 +403,16 @@
 
     try {
 
+      const token = localStorage.getItem("claimguard_token") || "";
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const response = await fetch(
         apiUrl("/api/chat/stream"),
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
+          credentials: "include",
+          headers,
           body: JSON.stringify({
             message: cleanText,
             session_id: sessionId,
@@ -447,7 +459,7 @@
 
             if (event.session_id) {
               sessionId = event.session_id;
-              localStorage.setItem("claimy_session", sessionId);
+              localStorage.setItem(getSessionStorageKey(), sessionId);
             }
 
           } else if (event.type === "chunk") {

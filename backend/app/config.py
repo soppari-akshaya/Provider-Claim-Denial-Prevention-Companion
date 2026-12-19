@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import secrets
 import tempfile
 from urllib.parse import urlparse, parse_qs, unquote
 from dotenv import load_dotenv
@@ -160,3 +161,28 @@ RAG_COLLECTION = _get_env("RAG_COLLECTION", default="insurance_policy").strip()
 MODEL_PATH = ROOT / "models" / "denial_risk.joblib"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 SCHEMA_PATH = ROOT / "database" / "schema.sql"
+
+# ============================================================
+# SESSION / AUTHENTICATION SECRET
+# ============================================================
+
+def _load_auth_secret() -> str:
+    env_secret = _get_env("AUTH_SECRET", "SECRET_KEY", default="").strip()
+    if env_secret:
+        return env_secret
+    secret_file = PROJECT_ROOT / ".auth_secret"
+    try:
+        if secret_file.is_file():
+            stored = secret_file.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+        generated = secrets.token_hex(32)
+        secret_file.write_text(generated, encoding="utf-8")
+        return generated
+    except OSError:
+        return secrets.token_hex(32)
+
+
+AUTH_SECRET = _load_auth_secret()
+AUTH_COOKIE_NAME = "claimguard_session"
+AUTH_TOKEN_TTL_SECONDS = _get_int_env("AUTH_TOKEN_TTL_SECONDS", default=86400 * 7)

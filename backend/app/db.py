@@ -141,13 +141,96 @@ def get_conn(database: bool = True):
         raise DatabaseConnectionError(format_db_error(exc)) from exc
 
 
+_OWNERSHIP_TABLES = (
+    "patients",
+    "insurance_policies",
+    "claims",
+    "claim_documents",
+    "claim_validations",
+    "denial_predictions",
+    "chat_messages",
+)
+
+
+def _apply_ownership_migrations(cur):
+    """
+    Safely add user_id ownership columns/indexes/FKs to existing tables
+    without deleting or reassigning unowned legacy records.
+    """
+    for table in _OWNERSHIP_TABLES:
+        cur.execute(f"SHOW COLUMNS FROM `{table}` LIKE 'user_id'")
+        if not cur.fetchone():
+            cur.execute(f"ALTER TABLE `{table}` ADD COLUMN user_id BIGINT NULL")
+            cur.execute(f"ALTER TABLE `{table}` ADD INDEX `idx_{table}_user` (user_id)")
+            cur.execute(
+                f"ALTER TABLE `{table}` "
+                f"ADD CONSTRAINT `fk_{table}_user` FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL"
+            )
+
+    # Backfill ONLY where an explicit provider -> user relationship already exists.
+    cur.execute(
+        """
+        UPDATE claims c
+        JOIN providers p ON c.provider_ref_id = p.id
+        SET c.user_id = p.user_id
+        WHERE c.user_id IS NULL AND p.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE claim_documents d
+        JOIN claims c ON d.claim_id = c.claim_id
+        SET d.user_id = c.user_id
+        WHERE d.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE claim_validations v
+        JOIN claims c ON v.claim_id = c.claim_id
+        SET v.user_id = c.user_id
+        WHERE v.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE denial_predictions dp
+        JOIN claims c ON dp.claim_id = c.claim_id
+        SET dp.user_id = c.user_id
+        WHERE dp.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE notifications n
+        JOIN claims c ON n.claim_id = c.claim_id
+        SET n.user_id = c.user_id
+        WHERE n.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE patients pt
+        JOIN claims c ON c.patient_ref_id = pt.id
+        SET pt.user_id = c.user_id
+        WHERE pt.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+    cur.execute(
+        """
+        UPDATE insurance_policies ip
+        JOIN claims c ON c.insurance_policy_id = ip.id
+        SET ip.user_id = c.user_id
+        WHERE ip.user_id IS NULL AND c.user_id IS NOT NULL
+        """
+    )
+
+
 def ensure_database_initialized():
     """
     Create the configured database (if needed) and any missing tables from
-    schema.sql without deleting or altering existing data.
-
-    Connects directly to DB_NAME first so managed cloud MySQL databases where
-    CREATE DATABASE is restricted still initialize all tables cleanly.
+    schema.sql, plus safe ownership column migrations, without deleting or
+    altering existing data.
     """
     if not SCHEMA_PATH.is_file():
         raise DatabaseConnectionError(
@@ -183,6 +266,7 @@ def ensure_database_initialized():
                     cur.execute(f"USE `{DB_NAME}`")
             else:
                 cur.execute(stmt)
+        _apply_ownership_migrations(cur)
         conn.commit()
     except mysql.connector.Error as exc:
         conn.rollback()
@@ -219,7 +303,10 @@ def health():
         }
         cur.execute("SHOW TABLES")
         existing_tables = {row[0] for row in cur.fetchall()}
-        return required_tables.issubset(existing_tables)
+        if not required_tables.issubset(existing_tables):
+            return False
+        cur.execute("SHOW COLUMNS FROM claims LIKE 'user_id'")
+        return cur.fetchone() is not None
     finally:
         cur.close()
         conn.close()
@@ -229,15 +316,16 @@ def health():
 # CLAIMS & RELATIONAL ENTITIES
 # ============================================================
 
-def _upsert_provider(cur, payload):
-    provider_code = (payload.get("provider_id") or "").strip() or None
+def _upsert_provider(cur, payload, user_id):
+    raw_code = (payload.get("provider_id") or "").strip() or None
+    provider_code = f"{user_id}:{raw_code}"[:60] if raw_code else None
     facility = (payload.get("facility") or "").strip() or None
     network_status = payload.get("provider_network_status") or "In-Network"
 
     if provider_code:
         cur.execute(
-            "SELECT id FROM providers WHERE provider_code = %s LIMIT 1",
-            (provider_code,),
+            "SELECT id FROM providers WHERE provider_code = %s AND user_id = %s LIMIT 1",
+            (provider_code, user_id),
         )
         row = cur.fetchone()
         if row:
@@ -245,16 +333,17 @@ def _upsert_provider(cur, payload):
 
     cur.execute(
         """
-        INSERT INTO providers (provider_code, provider_name, facility, network_status)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO providers (user_id, provider_code, provider_name, facility, network_status)
+        VALUES (%s, %s, %s, %s, %s)
         """,
-        (provider_code, facility or provider_code, facility, network_status),
+        (user_id, provider_code, facility or raw_code, facility, network_status),
     )
     return cur.lastrowid
 
 
-def _upsert_patient(cur, payload):
-    patient_code = (payload.get("patient_id") or "").strip() or None
+def _upsert_patient(cur, payload, user_id):
+    raw_code = (payload.get("patient_id") or "").strip() or None
+    patient_code = f"{user_id}:{raw_code}"[:60] if raw_code else None
     full_name = (payload.get("patient_name") or "").strip() or None
     age = payload.get("patient_age")
     dob = payload.get("date_of_birth") or None
@@ -262,8 +351,8 @@ def _upsert_patient(cur, payload):
 
     if patient_code:
         cur.execute(
-            "SELECT id FROM patients WHERE patient_code = %s LIMIT 1",
-            (patient_code,),
+            "SELECT id FROM patients WHERE patient_code = %s AND user_id = %s LIMIT 1",
+            (patient_code, user_id),
         )
         row = cur.fetchone()
         if row:
@@ -271,18 +360,19 @@ def _upsert_patient(cur, payload):
 
     cur.execute(
         """
-        INSERT INTO patients (patient_code, full_name, age, date_of_birth, gender)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO patients (user_id, patient_code, full_name, age, date_of_birth, gender)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
-        (patient_code, full_name, age, dob, gender),
+        (user_id, patient_code, full_name, age, dob, gender),
     )
     return cur.lastrowid
 
 
-def _insert_insurance_policy(cur, patient_ref_id, payload):
+def _insert_insurance_policy(cur, patient_ref_id, payload, user_id):
     cur.execute(
         """
         INSERT INTO insurance_policies (
+            user_id,
             patient_id,
             insurance_type,
             payer_name,
@@ -292,9 +382,10 @@ def _insert_insurance_policy(cur, patient_ref_id, payload):
             eligibility_status,
             coverage_status
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
+            user_id,
             patient_ref_id,
             payload.get("insurance_type") or payload.get("insurance"),
             payload.get("payer"),
@@ -308,7 +399,7 @@ def _insert_insurance_policy(cur, patient_ref_id, payload):
     return cur.lastrowid
 
 
-def _record_claim_details(cur, claim_id, payload, result, answer=None):
+def _record_claim_details(cur, claim_id, payload, result, user_id, answer=None):
     doc_val = str(
         payload.get("documentation_complete") or payload.get("documentation") or "No"
     ).strip()
@@ -319,10 +410,11 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
     )
     cur.execute(
         """
-        INSERT INTO claim_documents (claim_id, document_type, document_status, notes)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO claim_documents (user_id, claim_id, document_type, document_status, notes)
+        VALUES (%s, %s, %s, %s, %s)
         """,
         (
+            user_id,
             claim_id,
             "Supporting Clinical Documentation",
             doc_status,
@@ -333,6 +425,7 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
     cur.execute(
         """
         INSERT INTO claim_validations (
+            user_id,
             claim_id,
             prior_authorization,
             documentation_complete,
@@ -346,9 +439,10 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
             readiness_level,
             issue_count
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
+            user_id,
             claim_id,
             payload.get("prior_authorization"),
             payload.get("documentation_complete"),
@@ -367,6 +461,7 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
     cur.execute(
         """
         INSERT INTO denial_predictions (
+            user_id,
             claim_id,
             denial_probability,
             risk_percent,
@@ -375,9 +470,10 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
             recommendations,
             ai_summary
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
+            user_id,
             claim_id,
             result.get("denial_probability") or 0,
             result.get("risk_percent"),
@@ -393,11 +489,12 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
     if risk_level in {"High", "Very High"} or issue_count > 0:
         cur.execute(
             """
-            INSERT INTO notifications (claim_id, severity, title, message)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO notifications (claim_id, user_id, severity, title, message)
+            VALUES (%s, %s, %s, %s, %s)
             """,
             (
                 claim_id,
+                user_id,
                 "High" if risk_level in {"High", "Very High"} else "Medium",
                 f"Claim {claim_id}: {risk_level} denial risk",
                 f"{issue_count} pre-submission issue(s) detected. Review recommendations before submission.",
@@ -405,13 +502,18 @@ def _record_claim_details(cur, claim_id, payload, result, answer=None):
         )
 
 
-def save_claim(claim_id, payload, result, answer="", sources=None):
+def save_claim(claim_id, payload, result, user_id, answer="", sources=None):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required to save a claim.")
+    user_id = int(user_id)
+
     conn = get_conn()
     cur = conn.cursor()
 
     sql = """
         INSERT INTO claims (
             claim_id,
+            user_id,
             provider_ref_id,
             patient_ref_id,
             insurance_policy_id,
@@ -445,17 +547,18 @@ def save_claim(claim_id, payload, result, answer="", sources=None):
             %s, %s, %s, %s, %s,
             %s, %s, %s, %s, %s,
             %s, %s, %s, %s, %s,
-            %s, %s
+            %s, %s, %s
         )
     """
 
     try:
-        provider_ref_id = _upsert_provider(cur, payload)
-        patient_ref_id = _upsert_patient(cur, payload)
-        insurance_policy_id = _insert_insurance_policy(cur, patient_ref_id, payload)
+        provider_ref_id = _upsert_provider(cur, payload, user_id)
+        patient_ref_id = _upsert_patient(cur, payload, user_id)
+        insurance_policy_id = _insert_insurance_policy(cur, patient_ref_id, payload, user_id)
 
         values = (
             claim_id,
+            user_id,
             provider_ref_id,
             patient_ref_id,
             insurance_policy_id,
@@ -486,7 +589,7 @@ def save_claim(claim_id, payload, result, answer="", sources=None):
 
         cur.execute(sql, values)
         claim_row_id = cur.lastrowid
-        _record_claim_details(cur, claim_id, payload, result, answer=answer)
+        _record_claim_details(cur, claim_id, payload, result, user_id=user_id, answer=answer)
         conn.commit()
         return claim_row_id
 
@@ -499,13 +602,16 @@ def save_claim(claim_id, payload, result, answer="", sources=None):
         conn.close()
 
 
-def update_claim(claim_id, payload, result):
+def update_claim(claim_id, payload, result, user_id):
+    """
+    Re-save a user's claim in place after a "Fix Claim" correction.
+    Raises LookupError if not found, PermissionError if owned by another user.
+    """
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required to update a claim.")
+    user_id = int(user_id)
     claim_id = str(claim_id or "").strip()
-    """
-    Re-save a claim in place after a "Fix Claim" correction, instead of
-    inserting a new row. Returns True if a row was updated, False if no
-    claim with this claim_id exists.
-    """
+
     conn = get_conn()
     cur = conn.cursor()
 
@@ -531,7 +637,7 @@ def update_claim(claim_id, payload, result):
             risk_level = %s,
             risk_factors = %s,
             recommendations = %s
-        WHERE claim_id = %s
+        WHERE claim_id = %s AND user_id = %s
     """
 
     values = (
@@ -556,33 +662,24 @@ def update_claim(claim_id, payload, result):
         json.dumps(result.get("risk_factors") or []),
         json.dumps(result.get("recommendations") or []),
         claim_id,
+        user_id,
     )
 
     try:
-        cur.execute(sql, values)
-
-        # IMPORTANT:
-        # MySQL may return rowcount == 0 when the UPDATE matched an
-        # existing row but the submitted values are identical to the
-        # values already stored. That is NOT a "claim not found" case.
-
         cur.execute(
-            """
-            SELECT 1
-            FROM claims
-            WHERE claim_id = %s
-            LIMIT 1
-            """,
-            (claim_id,)
+            "SELECT user_id FROM claims WHERE claim_id = %s LIMIT 1",
+            (claim_id,),
         )
-
-        exists = cur.fetchone() is not None
-
-        if not exists:
+        owner_row = cur.fetchone()
+        if not owner_row:
             conn.rollback()
-            return False
+            raise LookupError(f"Claim {claim_id} was not found.")
+        if owner_row[0] != user_id:
+            conn.rollback()
+            raise PermissionError("Access denied: you do not own this claim.")
 
-        _record_claim_details(cur, claim_id, payload, result)
+        cur.execute(sql, values)
+        _record_claim_details(cur, claim_id, payload, result, user_id=user_id)
         conn.commit()
         return True
 
@@ -595,13 +692,18 @@ def update_claim(claim_id, payload, result):
         conn.close()
 
 
-def list_claims(limit=50):
+def list_claims(user_id, limit=50):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required to list claims.")
+    user_id = int(user_id)
+
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
 
     sql = """
         SELECT
             claim_id,
+            user_id,
             patient_name,
             patient_age,
             diagnosis_code,
@@ -625,6 +727,7 @@ def list_claims(limit=50):
             ai_summary,
             created_at
         FROM claims
+        WHERE user_id = %s
         ORDER BY created_at DESC
         LIMIT %s
     """
@@ -632,29 +735,30 @@ def list_claims(limit=50):
     try:
         cur.execute(
             sql,
-            (max(1, min(int(limit), 200)),)
+            (user_id, max(1, min(int(limit), 200))),
         )
-
         rows = cur.fetchall()
-
         for row in rows:
             row["risk_factors"] = _load_json(row.get("risk_factors"))
             row["recommendations"] = _load_json(row.get("recommendations"))
-
         return rows
-
     finally:
         cur.close()
         conn.close()
 
 
-def get_claim(claim_id):
+def get_claim(claim_id, user_id):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required to retrieve a claim.")
+    user_id = int(user_id)
+
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
 
     sql = """
         SELECT
             claim_id,
+            user_id,
             patient_name,
             patient_age,
             diagnosis_code,
@@ -679,18 +783,158 @@ def get_claim(claim_id):
             created_at
         FROM claims
         WHERE claim_id = %s
+        LIMIT 1
     """
 
     try:
         cur.execute(sql, (claim_id,))
         row = cur.fetchone()
+        if not row:
+            return None
+        if row.get("user_id") != user_id:
+            raise PermissionError("Access denied: you do not own this claim.")
 
-        if row:
-            row["risk_factors"] = _load_json(row.get("risk_factors"))
-            row["recommendations"] = _load_json(row.get("recommendations"))
-
+        row["risk_factors"] = _load_json(row.get("risk_factors"))
+        row["recommendations"] = _load_json(row.get("recommendations"))
         return row
+    finally:
+        cur.close()
+        conn.close()
 
+
+def get_dashboard_stats(user_id):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required.")
+    user_id = int(user_id)
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT denial_probability, claim_amount
+            FROM claims
+            WHERE user_id = %s
+            """,
+            (user_id,),
+        )
+        rows = cur.fetchall()
+        total = len(rows)
+        high_risk = 0
+        prevented = 0
+        revenue_protected = 0.0
+        for r in rows:
+            risk = round(float(r.get("denial_probability") or 0) * 100)
+            amt = float(r.get("claim_amount") or 0)
+            if risk >= 70:
+                high_risk += 1
+            elif risk < 30:
+                prevented += 1
+                revenue_protected += amt
+        return {
+            "claims_analyzed": total,
+            "high_risk_claims": high_risk,
+            "potential_denials_prevented": prevented,
+            "revenue_protected": round(revenue_protected, 2),
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+def list_notifications(user_id, limit=50):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required.")
+    user_id = int(user_id)
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT id, claim_id, user_id, severity, title, message, is_read, created_at
+            FROM notifications
+            WHERE user_id = %s
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (user_id, max(1, min(int(limit), 200))),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+
+def list_claim_documents(claim_id, user_id):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required.")
+    user_id = int(user_id)
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT user_id FROM claims WHERE claim_id = %s LIMIT 1",
+            (claim_id,),
+        )
+        owner = cur.fetchone()
+        if not owner:
+            raise LookupError("Claim not found")
+        if owner.get("user_id") != user_id:
+            raise PermissionError("Access denied: you do not own this claim.")
+
+        cur.execute(
+            """
+            SELECT id, claim_id, document_type, document_status, notes, uploaded_at
+            FROM claim_documents
+            WHERE claim_id = %s AND user_id = %s
+            ORDER BY uploaded_at DESC
+            """,
+            (claim_id, user_id),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+
+def list_all_claims_admin(limit=100):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT
+                claim_id, user_id, patient_name, patient_age, diagnosis_code,
+                procedure_code, insurance_type, claim_amount, risk_level,
+                denial_probability, created_at
+            FROM claims
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (max(1, min(int(limit), 200)),),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+
+def list_users_admin(limit=100):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT id, full_name, email, role, is_active, created_at
+            FROM users
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (max(1, min(int(limit), 200)),),
+        )
+        return cur.fetchall()
     finally:
         cur.close()
         conn.close()
@@ -711,24 +955,26 @@ def _load_json(value):
 # CHAT
 # ============================================================
 
-def save_chat(session_id, role, message, claim_id=None):
+def save_chat(session_id, role, message, user_id=None, claim_id=None):
     conn = get_conn()
     cur = conn.cursor()
 
     sql = """
         INSERT INTO chat_messages (
+            user_id,
             session_id,
             claim_id,
             role,
             message
         )
-        VALUES (%s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s)
     """
 
     try:
         cur.execute(
             sql,
             (
+                int(user_id) if user_id is not None else None,
                 session_id,
                 claim_id,
                 role,
@@ -742,6 +988,30 @@ def save_chat(session_id, role, message, claim_id=None):
         conn.rollback()
         raise
 
+    finally:
+        cur.close()
+        conn.close()
+
+
+def list_chat_messages(session_id, user_id, limit=100):
+    if user_id is None:
+        raise ValueError("Authenticated user_id is required.")
+    user_id = int(user_id)
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT id, user_id, session_id, claim_id, role, message, created_at
+            FROM chat_messages
+            WHERE session_id = %s AND user_id = %s
+            ORDER BY created_at ASC
+            LIMIT %s
+            """,
+            (session_id, user_id, max(1, min(int(limit), 200))),
+        )
+        return cur.fetchall()
     finally:
         cur.close()
         conn.close()
@@ -945,6 +1215,37 @@ def get_user_by_email(email):
     except mysql.connector.Error as exc:
         raise DatabaseConnectionError(format_db_error(exc)) from exc
 
+    finally:
+        cur.close()
+        conn.close()
+
+
+def get_user_by_id(user_id):
+    """
+    Get an active user by ID without returning password_hash.
+    """
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+
+    try:
+        cur.execute(
+            """
+            SELECT
+                id,
+                full_name,
+                email,
+                role,
+                is_active,
+                created_at
+            FROM users
+            WHERE id = %s
+            LIMIT 1
+            """,
+            (int(user_id),),
+        )
+        return cur.fetchone()
+    except mysql.connector.Error as exc:
+        raise DatabaseConnectionError(format_db_error(exc)) from exc
     finally:
         cur.close()
         conn.close()

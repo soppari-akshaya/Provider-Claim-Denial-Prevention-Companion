@@ -72,7 +72,10 @@ def main():
             "password": test_password,
         })
         assert login_ok.status_code == 200, f"Expected 200, got {login_ok.status_code}: {login_ok.text}"
-        assert login_ok.json()["user"]["email"] == test_email
+        login_data = login_ok.json()
+        assert login_data["user"]["email"] == test_email
+        token = login_data["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
         print("   PASS: Login succeeded with registered credentials.")
 
         print("7. Testing incorrect password handling...")
@@ -83,21 +86,28 @@ def main():
         assert login_bad.status_code == 401, f"Expected 401, got {login_bad.status_code}: {login_bad.text}"
         print("   PASS: Incorrect password rejected with 401.")
 
-        print("8. Testing existing prediction endpoint...")
-        pred = client.post("/api/predict", json={
-            "patient_age": 45,
-            "diagnosis_code": "E11.9",
-            "procedure_code": "99213",
-            "claim_amount": 250,
-        })
+        print("8. Testing authenticated prediction endpoint...")
+        pred = client.post(
+            "/api/predict",
+            headers=headers,
+            json={
+                "patient_age": 45,
+                "diagnosis_code": "E11.9",
+                "procedure_code": "99213",
+                "claim_amount": 250,
+            },
+        )
         assert pred.status_code == 200, f"Expected 200, got {pred.status_code}: {pred.text}"
         assert "denial_probability" in pred.json()
+        test_claim_id = pred.json()["claim_id"]
         print("   PASS: /api/predict succeeded.")
     finally:
-        # Clean up test user only
+        # Clean up test claim and test user only
         try:
             conn = db.get_conn()
             cur = conn.cursor()
+            if "test_claim_id" in locals():
+                cur.execute("DELETE FROM claims WHERE claim_id = %s", (test_claim_id,))
             cur.execute("DELETE FROM users WHERE email = %s", (test_email,))
             conn.commit()
             cur.close()
